@@ -50,12 +50,11 @@ const resilientFetch = async (input: RequestInfo | URL, init?: RequestInit | und
         throw customErr;
       }
       
-      if (url.includes('auth/v1/token') && response.status === 400) {
-         console.warn("[Supabase Auth] Refresh token inválido. Limpando sessão...");
+      if (url.includes('auth/v1/token') && url.includes('refresh_token') && response.status === 400) {
+         console.warn("[Supabase Auth] Refresh token inválido. Limpando sessão auth...");
          const projectRef = supabaseUrl.split('//')[1]?.split('.')[0] || 'default';
          localStorage.removeItem('supabase-auth-token');
          localStorage.removeItem(`sb-${projectRef}-auth-token`);
-         localStorage.removeItem('logged_user');
       } else if (response.status === 401 || response.status === 403) {
          try {
            const cloned = response.clone();
@@ -368,5 +367,137 @@ export const checkDatabaseHealth = async (timeout = 4000, maxAttempts = 1): Prom
     const isPaused = e?.code === 'DB_PAUSED_521' || e?.status === 521 || String(e?.message).includes('521') || String(e?.message).includes('pausado');
     console.warn('[DEBUG_SUPABASE] DB Health FAIL:', e?.message || e);
     return { ok: false, isPaused, error: e };
+  }
+};
+
+const isJwtValid = (token?: string | null): boolean => {
+  if (!token || typeof token !== 'string') return false;
+  const parts = token.split('.');
+  if (parts.length !== 3) return false;
+  try {
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const json = decodeURIComponent(
+      atob(base64)
+        .split('')
+        .map((c) => '%' + ('00' + c.charCodeAt(0).toString(16)).slice(-2))
+        .join('')
+    );
+    const payload = JSON.parse(json);
+    if (!payload?.exp) return true;
+    // Consider invalid if expiring within 30 seconds
+    return Number(payload.exp) * 1000 > Date.now() + 30_000;
+  } catch {
+    return false;
+  }
+};
+
+export const getValidAccessToken = async (forceRefresh = false): Promise<string | null> => {
+  try {
+    if (!forceRefresh) {
+      const { data: sessionData } = await supabase.auth.getSession();
+      const token = sessionData?.session?.access_token;
+      if (token && isJwtValid(token)) {
+        return token;
+      }
+    }
+
+    // Attempt refresh using existing refresh_token
+    try {
+      const { data: refData } = await supabase.auth.refreshSession();
+      const refToken = refData?.session?.access_token;
+      if (refToken && isJwtValid(refToken)) {
+        return refToken;
+      }
+    } catch (e) {
+      console.warn('[Auth] refreshSession falhou:', e);
+    }
+
+    // Fallback: if user is logged in via cached profile in localStorage, re-establish real Auth session
+    const savedRaw = typeof localStorage !== 'undefined' ? localStorage.getItem('logged_user') : null;
+    if (!savedRaw) return null;
+
+    let savedUser: any = null;
+    try {
+      savedUser = JSON.parse(savedRaw);
+    } catch {
+      return null;
+    }
+
+    if (!savedUser || savedUser.id === 'user_demo_1' || savedUser.workspaceId === 'ws_demo_company') {
+      return null;
+    }
+
+    const pin = String(savedUser.accessCode || '').trim();
+    if (!pin) return null;
+
+    const candidates: string[] = [];
+    if (savedUser.email && String(savedUser.email).includes('@')) {
+      candidates.push(String(savedUser.email).trim().toLowerCase());
+    }
+    const phoneDigits = String(savedUser.phone || '').replace(/\D/g, '');
+    if (phoneDigits) {
+      candidates.push(`${phoneDigits}@salgados.app`);
+      if (phoneDigits.startsWith('55') && phoneDigits.length > 11) {
+        candidates.push(`${phoneDigits.slice(2)}@salgados.app`);
+      } else if (phoneDigits.length >= 10 && phoneDigits.length <= 11) {
+        candidates.push(`55${phoneDigits}@salgados.app`);
+      }
+    }
+
+    const uniqueEmails = Array.from(new Set(candidates.filter(Boolean)));
+    for (const emailCandidate of uniqueEmails) {
+      try {
+        const res = await supabase.auth.signInWithPassword({ email: emailCandidate, password: pin });
+        const tok = res.data?.session?.access_token;
+        if (tok && isJwtValid(tok)) {
+          return tok;
+        }
+      } catch {}
+    }
+
+    // Sync PIN / email_confirm in Auth if Auth password was out of sync with users.access_code
+    if (savedUser.id && uniqueEmails.length > 0) {
+      try {
+        const syncRes = await fetch('/api/auth/force-sync-pin', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ userId: savedUser.id, pin })
+        });
+        if (syncRes.ok) {
+          for (const emailCandidate of uniqueEmails) {
+            try {
+              const res = await supabase.auth.signInWithPassword({ email: emailCandidate, password: pin });
+              const tok = res.data?.session?.access_token;
+              if (tok && isJwtValid(tok)) return tok;
+            } catch {}
+          }
+        } else {
+          // If user never had an Auth account created yet, signUp + relink
+          const primaryEmail = uniqueEmails[0];
+          const signUpRes = await supabase.auth.signUp({ email: primaryEmail, password: pin });
+          if (signUpRes.data?.user?.id) {
+            await fetch('/api/auth/relink-user', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ userId: savedUser.id, authId: signUpRes.data.user.id, pin })
+            }).catch(() => {});
+            if (signUpRes.data?.session?.access_token && isJwtValid(signUpRes.data.session.access_token)) {
+              return signUpRes.data.session.access_token;
+            }
+            const signInAfter = await supabase.auth.signInWithPassword({ email: primaryEmail, password: pin });
+            if (signInAfter.data?.session?.access_token && isJwtValid(signInAfter.data.session.access_token)) {
+              return signInAfter.data.session.access_token;
+            }
+          }
+        }
+      } catch (e) {
+        console.warn('[Auth] Falha na ressincronização silenciosa de sessão:', e);
+      }
+    }
+
+    return null;
+  } catch (e) {
+    console.warn('[Auth] getValidAccessToken error:', e);
+    return null;
   }
 };

@@ -11,7 +11,7 @@ import {
 } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
 import { toast } from 'sonner';
-import { supabase } from '../lib/supabase';
+import { getValidAccessToken } from '../lib/supabase';
 import { AppSection, ManagerShiftLink } from '../types';
 
 interface ShiftLinkModalProps {
@@ -52,29 +52,43 @@ export const ShiftLinkModal: React.FC<ShiftLinkModalProps> = ({
 
   const loadLink = async (regenerate = false) => {
     if (!workspaceId || !managerId || !selectedSectionId) return;
+    if (workspaceId === 'ws_demo_company') {
+      setErrorMsg('Links de turno pelo WhatsApp não funcionam no Modo Demonstração offline. Entre com sua conta real.');
+      return;
+    }
+
     setLoading(true);
     setErrorMsg(null);
     setConfirmRegenerate(false);
     try {
-      const { data: sessionData } = await supabase.auth.getSession();
-      const accessToken = sessionData?.session?.access_token;
+      const requestLink = async (accessToken: string) => {
+        return fetch('/api/shift-links/get-or-create', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${accessToken}`
+          },
+          body: JSON.stringify({
+            workspaceId,
+            managerId,
+            sectionId: selectedSectionId,
+            regenerate
+          })
+        });
+      };
+
+      let accessToken = await getValidAccessToken(false);
       if (!accessToken) {
-        throw new Error('Sessão expirada. Entre novamente para gerar links.');
+        throw new Error('Sessão expirada. Saia e entre novamente com seu PIN para renovar a autorização.');
       }
 
-      const resp = await fetch('/api/shift-links/get-or-create', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${accessToken}`
-        },
-        body: JSON.stringify({
-          workspaceId,
-          managerId,
-          sectionId: selectedSectionId,
-          regenerate
-        })
-      });
+      let resp = await requestLink(accessToken);
+      if (resp.status === 401) {
+        const freshToken = await getValidAccessToken(true);
+        if (freshToken) {
+          resp = await requestLink(freshToken);
+        }
+      }
 
       const data = await resp.json();
       if (!resp.ok || !data.link) {

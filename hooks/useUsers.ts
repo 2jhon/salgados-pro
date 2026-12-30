@@ -223,7 +223,8 @@ export const useUsers = () => {
 
       let authUserId = (payload as any).auth_id || null;
       
-      // If no valid auth session exists (new registration), create it first to pass RLS
+      // If no valid auth session exists (new registration), create it first to pass RLS.
+      // When an already-logged-in OWNER adds a team member (MANAGER), do NOT overwrite the member's auth_id with the owner's auth_id.
       const { data: sessionData } = await supabase.auth.getSession();
       if (!sessionData?.session?.user) {
          const targetEmail = (payload.email || `${payload.phone || Date.now()}@salgados.app`).toLowerCase();
@@ -237,7 +238,11 @@ export const useUsers = () => {
                authUserId = authRes.data.user.id;
             }
          } catch(e) { console.warn('Pre-signup failed', e); }
-      } else {
+      } else if (
+        payload.email &&
+        sessionData.session.user.email &&
+        payload.email.toLowerCase().trim() === sessionData.session.user.email.toLowerCase().trim()
+      ) {
          authUserId = authUserId || sessionData.session.user.id;
       }
 
