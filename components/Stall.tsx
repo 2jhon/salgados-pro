@@ -1,19 +1,21 @@
 
-import React, { useState, useMemo, useRef } from 'react';
-import { AppSection, User, Transaction, PeriodTotals, ConfigItem, Customer } from '../types';
+import React, { useState, useMemo, useRef, useEffect, useCallback } from 'react';
+import { AppSection, User, Transaction, PeriodTotals, ConfigItem, Customer, StaffShiftReport } from '../types';
 import { printer } from '../lib/printer';
 import { 
   Store, DollarSign, Clock, Truck, Calculator, 
   Save, Loader2, Check, AlertCircle, Search, TrendingDown,
   ShoppingBag, Settings, Globe, MessageCircle, Bike, Store as StoreIcon, X,
   ArrowRight, Minus, Edit3, Camera, Image as ImageIcon, MapPin, Info,
-  Printer, CheckCircle2, Share2, BarChart3, ChevronRight, ChevronLeft
+  Printer, CheckCircle2, Share2, BarChart3, ChevronRight, ChevronLeft,
+  Link2, ClipboardList, AlertTriangle, Coffee
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { shareReceipt } from '../lib/share';
 
-import { registerStockMovement } from '../lib/supabase';
+import { registerStockMovement, supabase } from '../lib/supabase';
 import { ProductInsights } from './ProductInsights';
+import { ShiftLinkModal } from './ShiftLinkModal';
 
 interface StallProps {
   section: AppSection;
@@ -39,6 +41,12 @@ export const Stall: React.FC<StallProps> = ({
   const [isSaving, setIsSaving] = useState(false);
   
   const [stallData, setStallData] = useState<Record<string, { took: string; returned: string }>>({});
+  const [nonRevenueDeductions, setNonRevenueDeductions] = useState<Record<string, { waste: number; used: number }>>({});
+  const [pendingReports, setPendingReports] = useState<StaffShiftReport[]>([]);
+  const [activeReportToReview, setActiveReportToReview] = useState<StaffShiftReport | null>(null);
+  const [applyOpts, setApplyOpts] = useState({ leftovers: true, waste: true, needs: true });
+  const [isResolvingReport, setIsResolvingReport] = useState(false);
+  const [showShiftLinkModal, setShowShiftLinkModal] = useState(false);
   
   const [itemToEditDefault, setItemToEditDefault] = useState<ConfigItem | null>(null);
   const [newDefaultQty, setNewDefaultQty] = useState('');
@@ -84,6 +92,222 @@ export const Stall: React.FC<StallProps> = ({
   } | null>(null);
 
   const hideMoney = user.hideSalesValues;
+
+  const resolveTargetStock = useCallback((itemName: string, fallbackItem: ConfigItem) => {
+    const normalize = (s: string) => s.trim().toLowerCase();
+    const targetName = normalize(itemName);
+    const isStrictlyLocal = sections.some(s => s.type === 'STOCK_STYLE' && s.globalStockMode === 'LOCAL');
+    let stockSection = sections.find(
+      s =>
+        s.type === 'STOCK_STYLE' &&
+        s.globalStockMode === 'LOCAL' &&
+        s.linkedSectionId === section.id &&
+        s.items.some(i => normalize(i.name) === targetName)
+    );
+    if (!stockSection && !isStrictlyLocal) {
+      stockSection = sections.find(
+        s =>
+          s.type === 'STOCK_STYLE' &&
+          s.globalStockMode === 'GLOBAL' &&
+          s.items.some(i => normalize(i.name) === targetName)
+      );
+    }
+    const stockItem = stockSection?.items.find(i => normalize(i.name) === targetName);
+    return {
+      sectionId: stockSection?.id || section.id,
+      item: stockItem || fallbackItem
+    };
+  }, [sections, section.id]);
+
+  const fetchPendingReports = useCallback(async () => {
+    try {
+      const { data: sessionData } = await supabase.auth.getSession();
+      const accessToken = sessionData?.session?.access_token;
+      if (!accessToken) return;
+
+      const resp = await fetch(
+        `/api/shift-reports/pending?workspaceId=${encodeURIComponent(section.workspaceId)}&sectionId=${encodeURIComponent(section.id)}`,
+        { headers: { Authorization: `Bearer ${accessToken}` } }
+      );
+      if (!resp.ok) return;
+      const data = await resp.json();
+      const list: StaffShiftReport[] = Array.isArray(data.reports) ? data.reports : [];
+      setPendingReports(list);
+      if (list.length > 0) {
+        setActiveReportToReview(prev => prev || list[0]);
+      }
+    } catch (e) {
+      console.warn('[Stall] Erro ao buscar contagens do turno:', e);
+    }
+  }, [section.workspaceId, section.id]);
+
+  useEffect(() => {
+    fetchPendingReports();
+  }, [fetchPendingReports]);
+
+  const handleApplyShiftReport = async () => {
+    if (!activeReportToReview) return;
+    setIsResolvingReport(true);
+    try {
+      const report = activeReportToReview;
+
+      // 1. Preenche sobras (Restou) automaticamente
+      if (applyOpts.leftovers && report.leftoverItems.length > 0) {
+        setStallData(prev => {
+          const next = { ...prev };
+          report.leftoverItems.forEach(l => {
+            const cfgItem = section.items.find(i => i.id === l.itemId || i.name.toLowerCase() === l.itemName.toLowerCase());
+            if (!cfgItem) return;
+            const defaultTook = cfgItem.defaultQty ? String(cfgItem.defaultQty) : '';
+            const existing = next[cfgItem.id] || { took: defaultTook, returned: '' };
+            next[cfgItem.id] = {
+              ...existing,
+              returned: String(l.qty)
+            };
+          });
+          return next;
+        });
+      }
+
+      // 2. Desconta desperdícios / utilizados sem somar valor (R$ 0,00)
+      if (applyOpts.waste && report.wasteItems.length > 0) {
+        const stockBatchMap: Record<string, { id: string; quantity: number }[]> = {};
+        const nonRevTx: Omit<Transaction, 'id' | 'date'>[] = [];
+        const newDeducts: Record<string, { waste: number; used: number }> = {};
+
+        for (const w of report.wasteItems) {
+          if (w.qty <= 0) continue;
+          const cfgItem = section.items.find(i => i.id === w.itemId || i.name.toLowerCase() === w.itemName.toLowerCase());
+          if (!cfgItem) continue;
+
+          if (!newDeducts[cfgItem.id]) newDeducts[cfgItem.id] = { waste: 0, used: 0 };
+          if (w.kind === 'USED') newDeducts[cfgItem.id].used += w.qty;
+          else newDeducts[cfgItem.id].waste += w.qty;
+
+          const resolved = resolveTargetStock(cfgItem.name, cfgItem);
+          if (!stockBatchMap[resolved.sectionId]) stockBatchMap[resolved.sectionId] = [];
+          stockBatchMap[resolved.sectionId].push({ id: resolved.item.id, quantity: w.qty });
+
+          const prevStock = resolved.item.currentStock || 0;
+          const nextStock = Math.max(0, prevStock - w.qty);
+
+          await registerStockMovement({
+            workspace_id: section.workspaceId,
+            item_id: resolved.item.id,
+            item_name: resolved.item.name,
+            movement_type: 'OUT',
+            reason: w.kind === 'USED' ? 'MANUAL_ADJUSTMENT' : 'LOSS',
+            quantity: w.qty,
+            previous_balance: prevStock,
+            new_balance: nextStock,
+            created_by: `${report.staffName} (via ${user.name})`
+          });
+
+          nonRevTx.push({
+            workspaceId: section.workspaceId,
+            category: section.name,
+            subCategory: w.kind === 'USED' ? 'CONSUMO' : 'PERDA',
+            item: `${cfgItem.name} (${w.kind === 'USED' ? 'UTILIZADO' : 'DESPERDÍCIO'} -${w.qty})`,
+            value: 0,
+            quantity: w.qty,
+            paymentMethod: 'SEM_VALOR',
+            isPending: false,
+            createdBy: `${report.staffName} (${user.name})`,
+            unitPrice: 0
+          });
+        }
+
+        setNonRevenueDeductions(prev => {
+          const merged = { ...prev };
+          Object.entries(newDeducts).forEach(([id, val]) => {
+            merged[id] = {
+              waste: (merged[id]?.waste || 0) + val.waste,
+              used: (merged[id]?.used || 0) + val.used
+            };
+          });
+          return merged;
+        });
+
+        for (const [secId, updates] of Object.entries(stockBatchMap)) {
+          await updateStockAtomic(secId, updates);
+        }
+
+        if (nonRevTx.length > 0) {
+          await addTransactions(nonRevTx);
+        }
+      }
+
+      // 3. Salva anotações de falta / coisas que precisam no inbox de notas
+      if (applyOpts.needs && report.needsNotes.trim() && addNote) {
+        await addNote({
+          workspaceId: section.workspaceId,
+          createdById: 'staff_shift',
+          createdByName: `${report.staffName} (${section.name})`,
+          content: `[Reposição ${section.name}] ${report.needsNotes.trim()}`,
+          type: 'ALERT'
+        });
+      }
+
+      // 4. Marca como APPLIED no servidor
+      const { data: sessionData } = await supabase.auth.getSession();
+      const accessToken = sessionData?.session?.access_token;
+      if (accessToken) {
+        await fetch(`/api/shift-reports/${encodeURIComponent(report.id)}/resolve`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${accessToken}`
+          },
+          body: JSON.stringify({
+            workspaceId: section.workspaceId,
+            status: 'APPLIED',
+            appliedBy: user.name
+          })
+        });
+      }
+
+      const remaining = pendingReports.filter(r => r.id !== report.id);
+      setPendingReports(remaining);
+      setActiveReportToReview(remaining[0] || null);
+      toast.success('Contagem aplicada e descontada sem somar valor!');
+    } catch (e: any) {
+      toast.error(e.message || 'Erro ao aplicar contagem.');
+    } finally {
+      setIsResolvingReport(false);
+    }
+  };
+
+  const handleDismissShiftReport = async () => {
+    if (!activeReportToReview) return;
+    setIsResolvingReport(true);
+    try {
+      const report = activeReportToReview;
+      const { data: sessionData } = await supabase.auth.getSession();
+      const accessToken = sessionData?.session?.access_token;
+      if (accessToken) {
+        await fetch(`/api/shift-reports/${encodeURIComponent(report.id)}/resolve`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${accessToken}`
+          },
+          body: JSON.stringify({
+            workspaceId: section.workspaceId,
+            status: 'DISMISSED',
+            appliedBy: user.name
+          })
+        });
+      }
+      const remaining = pendingReports.filter(r => r.id !== report.id);
+      setPendingReports(remaining);
+      setActiveReportToReview(remaining[0] || null);
+      toast.info('Apontamento dispensado.');
+    } catch (e: any) {
+      toast.error(e.message || 'Erro ao dispensar.');
+    } finally {
+      setIsResolvingReport(false);
+    }
+  };
 
   const filteredItems = useMemo(() => {
     return (section.items || []).filter(i => i.name.toLowerCase().includes(searchTerm.toLowerCase()));
@@ -270,14 +494,15 @@ export const Stall: React.FC<StallProps> = ({
           
           const took = parseFloat(tookStr || '0');
           const returned = parseFloat(returnedStr || '0');
-          const sold = Math.max(0, took - returned);
+          const nonRev = (nonRevenueDeductions[item.id]?.waste || 0) + (nonRevenueDeductions[item.id]?.used || 0);
+          const sold = Math.max(0, took - returned - nonRev);
           const price = getEffectiveConfigPrice(item, saleMethod);
           return acc + (sold * price);
        }, 0);
     } else {
        return Object.values(expenseEntries).reduce((acc: number, val: any) => acc + (parseFloat(val as string) || 0), 0);
     }
-  }, [activeTab, stallData, expenseEntries, section.items]);
+  }, [activeTab, stallData, expenseEntries, section.items, nonRevenueDeductions, saleMethod]);
 
   const canShowConfirmButton = currentTotal > 0;
 
@@ -304,36 +529,13 @@ export const Stall: React.FC<StallProps> = ({
         
         const took = parseFloat(tookStr || '0');
         const returned = parseFloat(returnedStr || '0');
-        const sold = Math.max(0, took - returned);
+        const nonRev = (nonRevenueDeductions[item.id]?.waste || 0) + (nonRevenueDeductions[item.id]?.used || 0);
+        const sold = Math.max(0, took - returned - nonRev);
 
         if (sold > 0) {
-          const normalize = (s: string) => s.trim().toLowerCase();
-          const targetName = normalize(item.name);
-          const isStrictlyLocal = sections.some(s => s.type === 'STOCK_STYLE' && s.globalStockMode === 'LOCAL');
-          let stockSection: AppSection | undefined;
-
-          // PRIORIDADE 1: Busca vínculo LOCAL
-          stockSection = sections.find(s => 
-            s.type === 'STOCK_STYLE' && 
-            s.globalStockMode === 'LOCAL' && 
-            s.linkedSectionId === section.id && 
-            s.items.some(i => normalize(i.name) === targetName)
-          );
-
-          // PRIORIDADE 2: Fallback para GLOBAL apenas se não houver modo estritamente local ativo
-          if (!stockSection && !isStrictlyLocal) {
-              stockSection = sections.find(s => 
-                s.type === 'STOCK_STYLE' && 
-                s.globalStockMode === 'GLOBAL' && 
-                s.items.some(i => normalize(i.name) === targetName)
-              );
-          }
-
-          if (stockSection) {
-              const stockItem = stockSection.items.find(i => normalize(i.name) === targetName);
-              if (stockItem && (stockItem.currentStock || 0) < sold) {
-                  negativeItems.push(item.name);
-              }
+          const resolved = resolveTargetStock(item.name, item);
+          if (resolved.item && (resolved.item.currentStock || 0) < sold) {
+            negativeItems.push(item.name);
           }
         }
       });
@@ -363,7 +565,8 @@ export const Stall: React.FC<StallProps> = ({
           
           const took = parseFloat(tookStr || '0');
           const returned = parseFloat(returnedStr || '0');
-          const sold = Math.max(0, took - returned);
+          const nonRev = (nonRevenueDeductions[item.id]?.waste || 0) + (nonRevenueDeductions[item.id]?.used || 0);
+          const sold = Math.max(0, took - returned - nonRev);
 
           if (sold > 0) {
              const price = getEffectiveConfigPrice(item, saleMethod);
@@ -388,24 +591,28 @@ export const Stall: React.FC<StallProps> = ({
        await addTransactions(newTx);
        toast.success("Venda registrada com sucesso!");
        
-       // Update Stock in Sections and register movements
-       const stockUpdates: { id: string, quantity: number }[] = [];
+       // Update Stock in resolved STOCK_STYLE sections (or fallback to current section) and register movements
+       const stockUpdatesBySection: Record<string, { id: string, quantity: number }[]> = {};
        
        for (const tx of newTx) {
          const item = section.items.find(i => i.name === tx.item);
          if (item) {
-           stockUpdates.push({ id: item.id, quantity: tx.quantity || 0 });
+           const resolved = resolveTargetStock(item.name, item);
+           if (!stockUpdatesBySection[resolved.sectionId]) {
+             stockUpdatesBySection[resolved.sectionId] = [];
+           }
+           stockUpdatesBySection[resolved.sectionId].push({ id: resolved.item.id, quantity: tx.quantity || 0 });
            
-           const currentStock = item.currentStock || 0;
+           const currentStock = resolved.item.currentStock || 0;
            const newStock = Math.max(0, currentStock - (tx.quantity || 0));
            
            // Low Stock Notification
-           if (addNote && item.trackStock === true && typeof item.minStock === 'number' && item.minStock > 0 && newStock <= item.minStock) {
+           if (addNote && resolved.item.trackStock === true && typeof resolved.item.minStock === 'number' && resolved.item.minStock > 0 && newStock <= resolved.item.minStock) {
              addNote({
                workspaceId: section.workspaceId,
                createdById: 'system',
                createdByName: 'Estoque',
-               content: `Estoque baixo: ${item.name} (${newStock} un). Mínimo: ${item.minStock} un.`,
+               content: `Estoque baixo: ${resolved.item.name} (${newStock} un). Mínimo: ${resolved.item.minStock} un.`,
                type: 'STOCK_LOW'
              });
            }
@@ -413,8 +620,8 @@ export const Stall: React.FC<StallProps> = ({
            // Register stock movement
            await registerStockMovement({
              workspace_id: section.workspaceId,
-             item_id: item.id,
-             item_name: item.name,
+             item_id: resolved.item.id,
+             item_name: resolved.item.name,
              movement_type: 'OUT',
              reason: 'SALE',
              quantity: tx.quantity || 0,
@@ -425,11 +632,14 @@ export const Stall: React.FC<StallProps> = ({
          }
        }
        
-       if (stockUpdates.length > 0) {
-         await updateStockAtomic(section.id, stockUpdates);
+       for (const [targetSecId, updates] of Object.entries(stockUpdatesBySection)) {
+         if (updates.length > 0) {
+           await updateStockAtomic(targetSecId, updates);
+         }
        }
 
        setStallData({});
+       setNonRevenueDeductions({});
        setCustomerName('');
        setSaleMethod('A_VISTA');
        const total = newTx.reduce((acc, t) => acc + t.value, 0);
@@ -542,6 +752,14 @@ export const Stall: React.FC<StallProps> = ({
             <TrendingDown className="w-4 h-4" /> Despesas
           </button>
         </div>
+        <button
+          type="button"
+          onClick={() => setShowShiftLinkModal(true)}
+          title="Link do Funcionário (WhatsApp)"
+          className="p-4 bg-emerald-50 text-emerald-600 rounded-[1.6rem] shadow-sm border border-emerald-200 hover:bg-emerald-600 hover:text-white transition-colors"
+        >
+          <Link2 className="w-6 h-6" />
+        </button>
         {user.role === 'OWNER' && (
           <button 
             onClick={() => setShowConfig(true)}
@@ -551,6 +769,34 @@ export const Stall: React.FC<StallProps> = ({
           </button>
         )}
       </div>
+
+      {/* Pending Shift Reports Banner */}
+      {pendingReports.length > 0 && (
+        <div className="bg-amber-50 border-2 border-amber-200 rounded-[2rem] p-4 sm:p-5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 shadow-sm animate-in slide-in-from-top-2">
+          <div className="flex items-start gap-3">
+            <div className="w-11 h-11 rounded-2xl bg-amber-500 text-white flex items-center justify-center shrink-0">
+              <ClipboardList size={22} />
+            </div>
+            <div>
+              <h4 className="text-sm font-black text-amber-950 uppercase tracking-tight">
+                {pendingReports.length === 1
+                  ? 'Anotação de Turno Recebida!'
+                  : `${pendingReports.length} Anotações de Turno Pendentes`}
+              </h4>
+              <p className="text-xs text-amber-800 font-medium mt-0.5">
+                Enviado por <strong>{pendingReports[0].staffName}</strong> · Deseja revisar e aplicar a contagem sem somar valor?
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setActiveReportToReview(pendingReports[0])}
+            className="w-full sm:w-auto px-5 py-3 bg-amber-600 hover:bg-amber-700 text-white rounded-2xl font-black text-[11px] uppercase tracking-wider shadow-md active:scale-95 transition-all shrink-0"
+          >
+            Revisar e Aplicar
+          </button>
+        </div>
+      )}
 
       {/* Search */}
       <div className="bg-white p-6 rounded-[2.5rem] shadow-xl border border-slate-50">
@@ -629,11 +875,13 @@ export const Stall: React.FC<StallProps> = ({
                         
                         const took = parseFloat((data as any).took || '0');
                         const returnedStr = (data as any).returned;
+                        const nonRevDeduct = nonRevenueDeductions[item.id];
+                        const nonRevTotal = (nonRevDeduct?.waste || 0) + (nonRevDeduct?.used || 0);
                         
                         let sold = 0;
                         if (returnedStr !== '' && returnedStr !== undefined) {
                            const returned = parseFloat(returnedStr);
-                           sold = Math.max(0, took - returned);
+                           sold = Math.max(0, took - returned - nonRevTotal);
                         }
                         
                         const price = getEffectiveConfigPrice(item, saleMethod);
@@ -730,6 +978,16 @@ export const Stall: React.FC<StallProps> = ({
                                     />
                                  </div>
                               </div>
+
+                              {nonRevTotal > 0 && (
+                                <div className="mt-2.5 bg-amber-50 border border-amber-200/80 rounded-xl px-3 py-1.5 flex items-center justify-between gap-2 text-[9px] font-black uppercase text-amber-800">
+                                   <span className="flex items-center gap-1 truncate">
+                                     <AlertTriangle size={11} className="shrink-0 text-amber-600" />
+                                     Sem Valor ({nonRevDeduct?.waste ? `${nonRevDeduct.waste} perda` : ''}{nonRevDeduct?.waste && nonRevDeduct?.used ? ' · ' : ''}{nonRevDeduct?.used ? `${nonRevDeduct.used} uso` : ''})
+                                   </span>
+                                   <span className="text-amber-700 shrink-0">-{nonRevTotal}</span>
+                                </div>
+                              )}
                            </div>
                         );
                      })}
@@ -1030,6 +1288,164 @@ export const Stall: React.FC<StallProps> = ({
            </div>
         </div>
       )}
+
+      {/* Modal de Confirmação da Contagem de Turno Enviada pelo Funcionário */}
+      {activeReportToReview && (
+        <div className="fixed inset-0 bg-slate-900/75 backdrop-blur-sm z-[130] flex items-end sm:items-center justify-center p-0 sm:p-4 animate-in fade-in">
+          <div className="bg-white w-full max-w-lg rounded-t-[2.2rem] sm:rounded-[2.5rem] shadow-2xl border border-slate-100 overflow-hidden flex flex-col max-h-[90vh]">
+            <div className="p-6 bg-emerald-600 text-white flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-11 h-11 rounded-2xl bg-white/15 flex items-center justify-center shrink-0">
+                  <ClipboardList size={22} />
+                </div>
+                <div className="min-w-0">
+                  <p className="text-[10px] font-black uppercase tracking-widest text-emerald-100">
+                    Contagem do Turno Recebida
+                  </p>
+                  <h3 className="text-lg font-black uppercase truncate">
+                    Deseja aplicar a contagem?
+                  </h3>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveReportToReview(null)}
+                className="p-2 rounded-full bg-white/15 hover:bg-white/25 transition-colors shrink-0"
+                title="Decidir depois"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <div className="p-6 space-y-4 overflow-y-auto">
+              <div className="bg-slate-50 border border-slate-200 rounded-2xl p-3.5 flex items-center justify-between text-xs">
+                <div>
+                  <span className="text-[10px] font-black uppercase text-slate-400 block">Enviado por</span>
+                  <span className="font-black text-slate-800 uppercase">{activeReportToReview.staffName}</span>
+                </div>
+                <div className="text-right">
+                  <span className="text-[10px] font-black uppercase text-slate-400 block">Horário</span>
+                  <span className="font-bold text-slate-600">
+                    {new Date(activeReportToReview.createdAt).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}
+                  </span>
+                </div>
+              </div>
+
+              <div className="bg-emerald-50 border border-emerald-200 rounded-2xl p-3.5 text-[11px] font-bold text-emerald-800 leading-relaxed">
+                Ao aplicar, as sobras preenchem o campo <strong>Restou</strong> e os desperdícios/utilizados são descontados do estoque <strong>sem somar valor em R$</strong> nas vendas.
+              </div>
+
+              {activeReportToReview.leftoverItems.length > 0 && (
+                <label className="block bg-white border-2 border-slate-100 rounded-2xl p-4 cursor-pointer hover:border-indigo-200 transition-colors">
+                  <div className="flex items-center justify-between gap-3 mb-2.5">
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="checkbox"
+                        checked={applyOpts.leftovers}
+                        onChange={e => setApplyOpts(prev => ({ ...prev, leftovers: e.target.checked }))}
+                        className="w-4 h-4 accent-indigo-600 rounded"
+                      />
+                      <span className="text-xs font-black uppercase text-slate-800">
+                        Aplicar Sobras no campo "Restou" ({activeReportToReview.leftoverItems.length})
+                      </span>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5 pl-6">
+                    {activeReportToReview.leftoverItems.map((l, idx) => (
+                      <span key={idx} className="bg-indigo-50 text-indigo-700 border border-indigo-100 px-2.5 py-1 rounded-xl text-[10px] font-black uppercase">
+                        {l.qty}x {l.itemName}
+                      </span>
+                    ))}
+                  </div>
+                </label>
+              )}
+
+              {activeReportToReview.wasteItems.length > 0 && (
+                <label className="block bg-white border-2 border-slate-100 rounded-2xl p-4 cursor-pointer hover:border-amber-200 transition-colors">
+                  <div className="flex items-center justify-between gap-3 mb-2.5">
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="checkbox"
+                        checked={applyOpts.waste}
+                        onChange={e => setApplyOpts(prev => ({ ...prev, waste: e.target.checked }))}
+                        className="w-4 h-4 accent-amber-600 rounded"
+                      />
+                      <span className="text-xs font-black uppercase text-slate-800">
+                        Descontar Perdas / Utilizados s/ Valor ({activeReportToReview.wasteItems.length})
+                      </span>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5 pl-6">
+                    {activeReportToReview.wasteItems.map((w, idx) => (
+                      <span
+                        key={idx}
+                        className={`px-2.5 py-1 rounded-xl text-[10px] font-black uppercase border flex items-center gap-1 ${
+                          w.kind === 'USED'
+                            ? 'bg-sky-50 text-sky-700 border-sky-200'
+                            : 'bg-amber-50 text-amber-800 border-amber-200'
+                        }`}
+                      >
+                        {w.kind === 'USED' ? <Coffee size={11} /> : <AlertTriangle size={11} />}
+                        {w.qty}x {w.itemName} ({w.kind === 'USED' ? 'Uso' : 'Perda'})
+                      </span>
+                    ))}
+                  </div>
+                </label>
+              )}
+
+              {activeReportToReview.needsNotes.trim() && (
+                <label className="block bg-white border-2 border-slate-100 rounded-2xl p-4 cursor-pointer hover:border-slate-200 transition-colors">
+                  <div className="flex items-center gap-2 mb-2">
+                    <input
+                      type="checkbox"
+                      checked={applyOpts.needs}
+                      onChange={e => setApplyOpts(prev => ({ ...prev, needs: e.target.checked }))}
+                      className="w-4 h-4 accent-slate-800 rounded"
+                    />
+                    <span className="text-xs font-black uppercase text-slate-800">
+                      Salvar Anotações do que Precisa no Inbox
+                    </span>
+                  </div>
+                  <p className="pl-6 text-xs font-bold text-slate-600 whitespace-pre-line bg-slate-50 p-3 rounded-xl border border-slate-100">
+                    {activeReportToReview.needsNotes}
+                  </p>
+                </label>
+              )}
+            </div>
+
+            <div className="p-5 bg-slate-50 border-t border-slate-100 flex gap-3">
+              <button
+                type="button"
+                onClick={handleDismissShiftReport}
+                disabled={isResolvingReport}
+                className="flex-1 py-3.5 rounded-2xl border border-slate-200 bg-white text-slate-500 hover:text-rose-600 hover:border-rose-200 font-black uppercase text-[10px] tracking-widest transition-all"
+              >
+                Dispensar
+              </button>
+              <button
+                type="button"
+                onClick={handleApplyShiftReport}
+                disabled={isResolvingReport}
+                className="flex-[2] py-3.5 rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white font-black uppercase text-[10px] tracking-widest shadow-lg flex items-center justify-center gap-2 transition-all active:scale-95 disabled:opacity-50"
+              >
+                {isResolvingReport ? <Loader2 size={16} className="animate-spin" /> : <CheckCircle2 size={16} />}
+                Aplicar Contagem
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal do Link de Turno WhatsApp */}
+      <ShiftLinkModal
+        isOpen={showShiftLinkModal}
+        onClose={() => setShowShiftLinkModal(false)}
+        workspaceId={section.workspaceId}
+        managerId={user.id}
+        managerName={user.name}
+        sections={[section]}
+        initialSectionId={section.id}
+      />
     </div>
   );
 };

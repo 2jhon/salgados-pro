@@ -171,6 +171,7 @@ export const Settings: React.FC<SettingsProps> = (props) => {
         {activeTab === 'EQUIPE' && (
           <TeamTab 
             users={props.users}
+            sections={props.sections}
             setShowUserModal={setShowUserModal}
             setEditingUser={setEditingUser}
             setUserForm={setUserForm}

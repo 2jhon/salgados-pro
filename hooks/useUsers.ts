@@ -400,29 +400,55 @@ export const useUsers = () => {
       let searchEmail = '';
       let isPhone = !cleanIdentifier.includes('@') && !/[a-zA-Z]/.test(cleanIdentifier);
       
-      if (type === 'COMPANY' && !isPhone) {
-        const user = await withRetry(() => findUserByEmail(cleanIdentifier)) as User | null;
-        searchEmail = user?.email || cleanIdentifier.toLowerCase();
-      } else {
-        const phone = cleanIdentifier.replace(/\D/g, '');
-        const user = await withRetry(() => findUserByPhone(phone)) as User | null;
-        searchEmail = user?.email || (phone ? `${phone}@salgados.app` : cleanIdentifier.toLowerCase());
+      try {
+        if (type === 'COMPANY' && !isPhone) {
+          const user = await findUserByEmail(cleanIdentifier);
+          searchEmail = user?.email || cleanIdentifier.toLowerCase();
+        } else {
+          const phone = cleanIdentifier.replace(/\D/g, '');
+          const user = await findUserByPhone(phone);
+          searchEmail = user?.email || (phone ? `${phone}@salgados.app` : cleanIdentifier.toLowerCase());
+        }
+      } catch (findErr: any) {
+        // Se for erro de banco pausado ou rede, verifica se temos o usuário no cache local
+        const savedRaw = localStorage.getItem('logged_user');
+        if (savedRaw) {
+          try {
+            const savedUser = JSON.parse(savedRaw);
+            const matchesEmail = savedUser.email && savedUser.email.toLowerCase() === cleanIdentifier.toLowerCase();
+            const matchesPhone = savedUser.phone && savedUser.phone.replace(/\D/g, '') === cleanIdentifier.replace(/\D/g, '');
+            if ((matchesEmail || matchesPhone) && String(savedUser.accessCode).trim() === pin.trim()) {
+              console.log("[Auth] Conexão com banco indisponível. Autenticado via cache local offline.");
+              return savedUser as User;
+            }
+          } catch(e) {}
+        }
+
+        if (findErr?.code === 'DB_PAUSED_521' || String(findErr?.message).includes('521') || String(findErr?.message).includes('pausado')) {
+          throw findErr;
+        }
+        searchEmail = isPhone ? `${cleanIdentifier.replace(/\D/g, '')}@salgados.app` : cleanIdentifier.toLowerCase();
       }
 
-      let authResult = await withRetry(() => supabase.auth.signInWithPassword({
+      let authResult = await supabase.auth.signInWithPassword({
         email: searchEmail,
         password: pin,
-      }));
+      });
+
+      // Se falhou por banco pausado (521), lança imediatamente
+      if (authResult.error && (authResult.error as any).code === 'DB_PAUSED_521') {
+        throw authResult.error;
+      }
 
       if (authResult.error) {
         const phone = cleanIdentifier.replace(/\D/g, '');
         if (phone.length >= 8) {
           const altEmail = `${phone}@salgados.app`;
           if (altEmail !== searchEmail) {
-            const altResult = await withRetry(() => supabase.auth.signInWithPassword({
+            const altResult = await supabase.auth.signInWithPassword({
               email: altEmail,
               password: pin,
-            }));
+            });
             if (!altResult.error) authResult = altResult;
           }
         }

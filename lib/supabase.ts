@@ -1,13 +1,15 @@
 import { createClient } from '@supabase/supabase-js';
 
-const supabaseUrl = 'https://vvxvwntjwjzalzjiwrmm.supabase.co';
-const supabaseAnonKey = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InZ2eHZ3bnRqd2p6YWx6aml3cm1tIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NjYwOTkyMjcsImV4cCI6MjA4MTY3NTIyN30.HrjArI3Mq5dvsYhQXTJw-cL691J7QMhj9ixh6mzz6sI'; 
+const metaEnv = typeof import.meta !== 'undefined' ? (import.meta as any).env : undefined;
+const supabaseUrl = metaEnv?.VITE_SUPABASE_URL || 'https://vvxvwntjwjzalzjiwrmm.supabase.co';
+const supabaseAnonKey = metaEnv?.VITE_SUPABASE_ANON_KEY || 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InZ2eHZ3bnRqd2p6YWx6aml3cm1tIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NjYwOTkyMjcsImV4cCI6MjA4MTY3NTIyN30.HrjArI3Mq5dvsYhQXTJw-cL691J7QMhj9ixh6mzz6sI'; 
 
-console.log('[DEBUG_SUPABASE] Initializing Supabase client...');
+console.log('[DEBUG_SUPABASE] Initializing Supabase client with url:', supabaseUrl);
 
 const resilientFetch = async (input: RequestInfo | URL, init?: RequestInit | undefined): Promise<Response> => {
   let attempts = 0;
-  const maxAttempts = 6; 
+  // Reduzido para 2 tentativas com timeout curto para NUNCA travar a UI do usuário
+  const maxAttempts = 2; 
   
   // Extrai a URL para log, lidando com Request objects
   let url = '';
@@ -21,7 +23,8 @@ const resilientFetch = async (input: RequestInfo | URL, init?: RequestInit | und
   
   while (attempts < maxAttempts) {
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 90000); // Aumentado para 90s
+    // Timeout ágil de 8 segundos (evita filas travadas e spinners infinitos)
+    const timeoutId = setTimeout(() => controller.abort(), 8000);
     
     try {
       let currentInput = input;
@@ -36,9 +39,20 @@ const resilientFetch = async (input: RequestInfo | URL, init?: RequestInit | und
       const response = await fetch(currentInput, { ...init, signal: controller.signal });
       clearTimeout(timeoutId);
       
+      // Detecção de Servidor Supabase Pausado ou Desligado (Cloudflare 521 / 503)
+      if (response.status === 521 || response.status === 502 || response.status === 504) {
+        const errorMsg = "O banco de dados Supabase está pausado ou em hibernação profunda (Erro 521: Servidor web fora do ar). Reative o projeto no painel do Supabase (supabase.com/dashboard).";
+        console.error(`[Supabase 521 Paused Project] URL: ${url}`);
+        const customErr = new Error(errorMsg);
+        (customErr as any).code = 'DB_PAUSED_521';
+        (customErr as any).status = response.status;
+        (customErr as any).url = url;
+        throw customErr;
+      }
+      
       if (url.includes('auth/v1/token') && response.status === 400) {
          console.warn("[Supabase Auth] Refresh token inválido. Limpando sessão...");
-         const projectRef = supabaseUrl.split('//')[1].split('.')[0];
+         const projectRef = supabaseUrl.split('//')[1]?.split('.')[0] || 'default';
          localStorage.removeItem('supabase-auth-token');
          localStorage.removeItem(`sb-${projectRef}-auth-token`);
          localStorage.removeItem('logged_user');
@@ -48,7 +62,7 @@ const resilientFetch = async (input: RequestInfo | URL, init?: RequestInit | und
            const text = await cloned.text();
            if (text.includes('InvalidJWTToken') || text.includes('expired')) {
              console.warn("[Supabase Auth] JWT Expirado ou Inválido. Forçando logout...");
-             const projectRef = supabaseUrl.split('//')[1].split('.')[0];
+             const projectRef = supabaseUrl.split('//')[1]?.split('.')[0] || 'default';
              localStorage.removeItem('supabase-auth-token');
              localStorage.removeItem(`sb-${projectRef}-auth-token`);
              localStorage.removeItem('logged_user');
@@ -60,55 +74,52 @@ const resilientFetch = async (input: RequestInfo | URL, init?: RequestInit | und
       return response;
     } catch (err: any) {
       clearTimeout(timeoutId);
+      
+      // Se for DB_PAUSED_521, não retenta à toa pois o servidor não vai subir em 1 segundo
+      if (err?.code === 'DB_PAUSED_521') {
+        throw err;
+      }
+
       const msg = (err?.message || String(err)).toLowerCase();
       const errName = err?.name || 'Error';
       
       const isAbort = err.name === 'AbortError' || msg.includes('aborted') || msg.includes('timeout');
-      const isNetwork = msg.includes('failed to fetch') || msg.includes('network error') || msg.includes('load failed') || msg.includes('net::err') || msg.includes('dns') || msg.includes('connection refused') || msg.includes('inacessível');
+      const isNetwork = msg.includes('failed to fetch') || msg.includes('network error') || msg.includes('load failed') || msg.includes('net::err') || msg.includes('dns') || msg.includes('connection refused') || msg.includes('inacessível') || msg.includes('enotfound');
       
       if (isAbort || isNetwork) {
         if (url.includes('refresh_token')) {
-           console.warn("[Supabase Auth] Falha de rede no refresh token. Limpando sessão local.");
-           const projectRef = supabaseUrl.split('//')[1].split('.')[0];
-           localStorage.removeItem('supabase-auth-token');
-           localStorage.removeItem(`sb-${projectRef}-auth-token`);
-           localStorage.removeItem('logged_user');
+           console.warn("[Supabase Auth] Falha de rede no refresh token.");
            throw err; 
         }
 
         attempts++;
         if (attempts >= maxAttempts) {
-          console.error(`[Supabase Fetch Failure] URL: ${url} | Name: ${errName} | Msg: ${err.message}`);
-          let reason = "Conexão Interrompida: O navegador não conseguiu completar a chamada.";
-          if (isAbort) reason = "Tempo Limite: O servidor demorou demais para responder (>90s).";
+          console.warn(`[Supabase Fetch Fast-Fail] URL: ${url} | Name: ${errName} | Msg: ${err.message}`);
+          let reason = "Conexão Interrompida: O servidor do banco de dados não respondeu.";
+          if (isAbort) reason = "Tempo Limite: O servidor demorou mais de 8s para responder.";
           
           const customErr = new Error(`${reason}
           
 DICAS:
-1. Verifique sua internet ou mude do Wi-Fi para os Dados Móveis.
-2. O servidor Supabase (${url}) pode estar em manutenção ou hibernação profunda.`);
+1. O projeto no Supabase pode estar pausado por inatividade gratuita. Acesse o painel supabase.com para reativá-lo.
+2. Verifique sua conexão com a internet ou alterne para Dados Móveis.`);
 
           (customErr as any).code = isAbort ? 'TIMEOUT_FETCH' : 'NETWORK_ERROR';
           (customErr as any).status = 0;
           (customErr as any).url = url;
           (customErr as any).originalError = err;
           throw customErr;
-        } else {
-          // Log de aviso apenas para tentativas intermediárias
-          console.warn(`[Supabase Resilience] Tentativa ${attempts}/${maxAttempts} falhou para URL: ${url}. Retentando...`);
         }
         
-        const delay = 3000 * attempts;
-        const jitter = Math.random() * 1000;
-        await new Promise(resolve => setTimeout(resolve, delay + jitter));
+        // Espera curta de 800ms antes da 2ª tentativa
+        await new Promise(resolve => setTimeout(resolve, 800));
       } else {
-        // Erros que não são de rede ou timeout (ex: TypeError por código errado)
         console.error(`[Supabase Fetch Error Unrecoverable] URL: ${url} | Name: ${errName} | Msg: ${err.message}`);
         throw err;
       }
     }
   }
-  throw new Error("Erro de Conexão Crítico.");
+  throw new Error("Erro de Conexão com o Banco.");
 };
 
 // Validação básica de Sanidade das chaves
@@ -207,6 +218,10 @@ export const isTimeoutError = (error: any): boolean => {
 export const safeStringifyError = (error: any): string => {
   if (error === null || error === undefined) return "Erro desconhecido";
   
+  if (error?.code === 'DB_PAUSED_521' || (error as any)?.status === 521 || String(error?.message).includes('521') || String(error?.message).includes('pausado')) {
+    return "Banco de Dados Supabase Pausado ou Inativo (Erro 521: Servidor web fora do ar). O projeto gratuito da Supabase pausa após período sem uso. Acesse supabase.com/dashboard para reativá-lo com 1 clique.";
+  }
+
   // Prioriza mensagens customizadas do Nexus/ResilientFetch
   if (error instanceof Error && ((error as any).code === 'NETWORK_ERROR' || (error as any).code === 'TIMEOUT_FETCH')) {
     return error.message;
@@ -221,7 +236,7 @@ export const safeStringifyError = (error: any): string => {
   }
   
   if (isNetworkError(error)) return "Problema de Conexão: Seu navegador não conseguiu falar com o servidor. Isso geralmente é bloqueio de Wi-Fi, DNS ou o servidor está em hibernação profunda. Tente usar Dados Móveis.";
-  if (isTimeoutError(error)) return "Tempo Esgotado: O servidor demorou mais de 60 segundos para responder. Clique em Limpar Sessão ou tente mais tarde.";
+  if (isTimeoutError(error)) return "Tempo Esgotado: O servidor demorou mais de 8 segundos para responder. Clique em Limpar Sessão ou tente mais tarde.";
 
   // Handle native JS Error objects with recursive cause check
   if (error instanceof Error) {
@@ -282,14 +297,16 @@ export const safeStringifyError = (error: any): string => {
   return String(error);
 };
 
-export async function withRetry<T>(fn: () => Promise<T>, retries = 1, delay = 2000): Promise<T> {
+export async function withRetry<T>(fn: () => Promise<T>, retries = 1, delay = 1000): Promise<T> {
   try {
     return await fn();
   } catch (error: any) {
-    // Se o erro for do resilientFetch (Network Exception), aqui damos uma última chance se retries > 0
+    // Se o banco estiver pausado pelo Supabase, não retenta
+    if (error?.code === 'DB_PAUSED_521' || (error as any).status === 521 || String(error?.message).includes('521') || String(error?.message).includes('pausado')) {
+      throw error;
+    }
+
     const isAuthError = error.status >= 400 && error.status < 500 && error.status !== 429;
-    
-    // Permitimos o retry de NETWORK_ERROR se ainda houverem tentativas, pois o delay maior do withRetry pode ajudar
     const isRetryable = (error.status === 500 || error.status === 502 || error.status === 503 || error.status === 429 || isNetworkError(error) || isTimeoutError(error)) && !isAuthError;
     
     if (isRetryable && retries > 0) {
@@ -326,52 +343,30 @@ export const upsertInventory = async (workspaceId: string, sectionId: string, it
   }
 };
 
-export const checkDatabaseHealth = async (timeout = 30000, maxAttempts = 3) => {
-  let attempts = 0;
-  
-  while (attempts < maxAttempts) {
-    try {
-      console.log(`[DEBUG_SUPABASE] Checking DB Health (Attempt ${attempts + 1})...`);
-      
-      const result = await withTimeout(
-        supabase.from('users').select('id').limit(1), 
-        timeout 
-      ) as any;
-      
-      const { error } = result;
-      
-      if (error) {
-        const code = String(error.code || '');
-        if (code === 'PGRST301' || code === '401' || code === '403' || code === 'PGRST116') {
-          console.warn('[DEBUG_SUPABASE] DB Connected but restricted (Health OK)');
-          return { ok: true };
-        }
-        // Retry on 5xx or network errors
-        if (isNetworkError(error) || isTimeoutError(error) || (error as any).status >= 500) {
-           throw error; 
-        }
-        throw error;
+export const checkDatabaseHealth = async (timeout = 4000, maxAttempts = 1): Promise<{ ok: boolean; isPaused?: boolean; error?: any }> => {
+  try {
+    console.log('[DEBUG_SUPABASE] Checking DB Health...');
+    const result = await withTimeout(
+      supabase.from('users').select('id').limit(1), 
+      timeout 
+    ) as any;
+    
+    const { error } = result;
+    if (error) {
+      const code = String(error.code || '');
+      if (code === 'PGRST301' || code === '401' || code === '403' || code === 'PGRST116') {
+        console.log('[DEBUG_SUPABASE] DB Connected (Restricted RLS - OK)');
+        return { ok: true, isPaused: false };
       }
-      
-      console.log('[DEBUG_SUPABASE] DB Health OK');
-      return { ok: true };
-    } catch (e: any) {
-      attempts++;
-      console.warn(`[DEBUG_SUPABASE] Health check attempt ${attempts} failed:`, e.message || e);
-      
-      if (attempts >= maxAttempts) {
-        const msg = safeStringifyError(e);
-        if (isTimeoutError(e)) {
-          console.warn('[DEBUG_SUPABASE] DB Health Timeout:', msg);
-        } else {
-          console.error('[DEBUG_SUPABASE] DB Health FAIL:', msg);
-        }
-        return { ok: false, error: e };
-      }
-      
-      // Exponential backoff for health check (2s, 4s, 8s)
-      await new Promise(res => setTimeout(res, 2000 * attempts));
+      const isPaused = error?.code === 'DB_PAUSED_521' || (error as any).status === 521 || String(error?.message).includes('521') || String(error?.message).includes('pausado');
+      console.warn('[DEBUG_SUPABASE] DB Health returned error:', error.message || error);
+      return { ok: false, isPaused, error };
     }
+    console.log('[DEBUG_SUPABASE] DB Health OK');
+    return { ok: true, isPaused: false };
+  } catch (e: any) {
+    const isPaused = e?.code === 'DB_PAUSED_521' || e?.status === 521 || String(e?.message).includes('521') || String(e?.message).includes('pausado');
+    console.warn('[DEBUG_SUPABASE] DB Health FAIL:', e?.message || e);
+    return { ok: false, isPaused, error: e };
   }
-  return { ok: false };
 };

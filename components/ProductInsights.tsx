@@ -15,7 +15,7 @@ interface ProductInsightsProps {
 export const ProductInsights: React.FC<ProductInsightsProps> = ({ transactions, title = 'Desempenho de Produtos', sectionName, isOwner, sections }) => {
   const [period, setPeriod] = useState<'day' | 'week' | 'month' | 'all'>('day');
 
-  const { productStats, expenseStats, totalSales, totalExpenses } = useMemo(() => {
+  const { productStats, expenseStats, wasteStats, totalSales, totalExpenses } = useMemo(() => {
     const now = new Date();
     
     // Robust local timezone bounds
@@ -57,6 +57,7 @@ export const ProductInsights: React.FC<ProductInsightsProps> = ({ transactions, 
 
     const pStats: Record<string, { quantity: number; revenue: number; cost: number; net: number }> = {};
     const eStats: Record<string, { quantity: number; revenue: number }> = {};
+    const wStats: Record<string, { quantity: number; kind: string }> = {};
     let tSales = 0;
     let tExpenses = 0;
 
@@ -64,11 +65,11 @@ export const ProductInsights: React.FC<ProductInsightsProps> = ({ transactions, 
       // Exclui auditorias
       if ((t.category || '').toUpperCase().trim() === 'AUDITORIA') return;
       
-      // Conta apenas itens que foram de fato vendidos (receitas), incluindo pendentes ou pagas
       const itemName = t.item || 'Item Desconhecido';
       const itemUpper = itemName.toUpperCase();
+      const subCat = (t.subCategory || '').toUpperCase().trim();
       
-      // Ignora recibos financeiros de contas a receber/pagar (já que o item original já foi contabilizado na data da respectiva venda)
+      // Ignora recibos financeiros de contas a receber/pagar
       if (
         itemUpper.startsWith('RECEBIMENTO DE FIADO') ||
         itemUpper.startsWith('PGTO DE DÍVIDA') ||
@@ -80,11 +81,14 @@ export const ProductInsights: React.FC<ProductInsightsProps> = ({ transactions, 
         return;
       }
 
-      if (t.subCategory === 'GASTOS') {
+      if (subCat === 'GASTOS') {
         if (!eStats[itemName]) eStats[itemName] = { quantity: 0, revenue: 0 };
         eStats[itemName].quantity += (t.quantity || 1);
         eStats[itemName].revenue += t.value;
         tExpenses += t.value;
+      } else if (subCat === 'PERDA' || subCat === 'CONSUMO' || subCat === 'DESPERDICIO') {
+        if (!wStats[itemName]) wStats[itemName] = { quantity: 0, kind: subCat };
+        wStats[itemName].quantity += (t.quantity || 1);
       } else {
         if (!pStats[itemName]) pStats[itemName] = { quantity: 0, revenue: 0, cost: 0, net: 0 };
         pStats[itemName].quantity += (t.quantity || 1);
@@ -100,10 +104,11 @@ export const ProductInsights: React.FC<ProductInsightsProps> = ({ transactions, 
     return {
       productStats: Object.entries(pStats).map(([name, data]) => ({ name, ...data })).sort((a, b) => b.quantity - a.quantity),
       expenseStats: Object.entries(eStats).map(([name, data]) => ({ name, ...data })).sort((a, b) => b.revenue - a.revenue),
+      wasteStats: Object.entries(wStats).map(([name, data]) => ({ name, ...data })).sort((a, b) => b.quantity - a.quantity),
       totalSales: tSales,
       totalExpenses: tExpenses
     };
-  }, [transactions, period, sectionName]);
+  }, [transactions, period, sectionName, sections]);
 
   let tCost = 0;
     Object.values(productStats).forEach(s => { tCost += (s as any).cost || 0; });
@@ -305,6 +310,34 @@ export const ProductInsights: React.FC<ProductInsightsProps> = ({ transactions, 
                     </div>
                     <div className="text-[8px] font-black uppercase tracking-widest text-slate-400">
                       Lançamentos
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {wasteStats.length > 0 && (
+          <div className="pt-2">
+            <h3 className="text-sm font-black text-slate-500 uppercase tracking-widest mb-4 flex items-center gap-2">
+              <Clock className="w-4 h-4 text-amber-500" /> Perdas & Consumo Interno (Sem Valor)
+            </h3>
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+              {wasteStats.map((stat, idx) => (
+                <div key={idx} className="p-4 rounded-2xl border border-amber-100 bg-amber-50/40 flex items-center justify-between">
+                  <div>
+                    <h4 className="font-bold text-slate-700 text-sm leading-tight">{stat.name}</h4>
+                    <span className="text-[10px] font-black text-amber-700 uppercase">
+                      {stat.kind === 'CONSUMO' ? 'Consumo / Utilizado' : 'Desperdício / Perda'} · Sem soma de R$
+                    </span>
+                  </div>
+                  <div className="text-right">
+                    <div className="text-2xl font-black text-amber-800 tracking-tighter">
+                      -{stat.quantity}
+                    </div>
+                    <div className="text-[8px] font-black uppercase tracking-widest text-amber-600">
+                      Unidades
                     </div>
                   </div>
                 </div>

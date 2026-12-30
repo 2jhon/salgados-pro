@@ -1,10 +1,12 @@
 
 import React, { useState } from 'react';
-import { UserPlus, Trash2, Edit3, Loader2 } from 'lucide-react';
-import { User } from '../../types';
+import { UserPlus, Trash2, Edit3, Loader2, Link2 } from 'lucide-react';
+import { AppSection, User } from '../../types';
+import { ShiftLinkModal } from '../ShiftLinkModal';
 
 interface TeamTabProps {
   users: User[];
+  sections?: AppSection[];
   setShowUserModal: (show: boolean) => void;
   setEditingUser: (u: User) => void;
   setUserForm: (form: any) => void;
@@ -13,10 +15,12 @@ interface TeamTabProps {
 }
 
 export const TeamTab: React.FC<TeamTabProps> = ({
-  users, setShowUserModal, setEditingUser, setUserForm, removeUser, currentUser
+  users, sections = [], setShowUserModal, setEditingUser, setUserForm, removeUser, currentUser
 }) => {
   const [confirmDeleteUserId, setConfirmDeleteUserId] = useState<string | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
+  const [shiftLinkUser, setShiftLinkUser] = useState<User | null>(null);
+
   const getRoleLabel = (role: string) => {
     switch (role) {
       case 'OWNER': return 'Proprietário';
@@ -24,6 +28,13 @@ export const TeamTab: React.FC<TeamTabProps> = ({
       case 'MANAGER_STALL': return 'Gerente Barraca';
       default: return 'Colaborador';
     }
+  };
+
+  const getUserSections = (u: User) => {
+    const operational = sections.filter(s => s.type !== 'STOCK_STYLE' && s.type !== 'SYSTEM_SETTINGS');
+    if (u.role === 'OWNER') return operational;
+    const assigned = u.assignedSectionIds || [];
+    return operational.filter(s => assigned.includes(s.id));
   };
 
   return (
@@ -65,6 +76,15 @@ export const TeamTab: React.FC<TeamTabProps> = ({
             </div>
 
             <div className="flex gap-2">
+              {user.role !== 'CUSTOMER' && (
+                <button
+                  onClick={() => setShiftLinkUser(user)}
+                  title="Link de Turno (WhatsApp Funcionário)"
+                  className="p-3 text-emerald-600 bg-emerald-50 hover:bg-emerald-600 hover:text-white rounded-2xl transition-all border border-emerald-100 shadow-sm"
+                >
+                  <Link2 size={18} />
+                </button>
+              )}
               <button 
                 onClick={() => {
                   setEditingUser(user);
@@ -94,6 +114,17 @@ export const TeamTab: React.FC<TeamTabProps> = ({
           </div>
         ))}
       </div>
+
+      {shiftLinkUser && (
+        <ShiftLinkModal
+          isOpen={!!shiftLinkUser}
+          onClose={() => setShiftLinkUser(null)}
+          workspaceId={currentUser.workspaceId}
+          managerId={shiftLinkUser.id}
+          managerName={shiftLinkUser.name}
+          sections={getUserSections(shiftLinkUser)}
+        />
+      )}
 
       {confirmDeleteUserId && (
         <div className="fixed inset-0 z-[9999] flex items-center justify-center p-6 bg-slate-950/80 backdrop-blur-sm animate-in fade-in duration-300">

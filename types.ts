@@ -350,3 +350,47 @@ export interface HistoricalSummary {
   metadata?: any;
   createdAt: string;
 }
+
+export interface ManagerShiftLink {
+  id: string;
+  workspaceId: string;
+  managerId: string;
+  managerName?: string;
+  sectionId: string;
+  sectionName?: string;
+  token: string;
+  isActive: boolean;
+  createdAt: string;
+  revokedAt?: string;
+}
+
+export interface ShiftWasteEntry {
+  itemId: string;
+  itemName: string;
+  qty: number;
+  kind: 'WASTE' | 'USED';
+}
+
+export interface ShiftLeftoverEntry {
+  itemId: string;
+  itemName: string;
+  qty: number;
+}
+
+export interface StaffShiftReport {
+  id: string;
+  workspaceId: string;
+  linkId: string;
+  managerId: string;
+  sectionId: string;
+  sectionName?: string;
+  staffName: string;
+  needsNotes: string;
+  wasteItems: ShiftWasteEntry[];
+  leftoverItems: ShiftLeftoverEntry[];
+  status: 'PENDING' | 'APPLIED' | 'DISMISSED';
+  appliedBy?: string;
+  appliedAt?: string;
+  createdAt: string;
+}
+

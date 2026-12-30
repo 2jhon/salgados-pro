@@ -144,6 +144,48 @@ export const useAppConfig = () => {
     if (!workspaceId) return;
     setActiveWorkspace(workspaceId);
     setLoading(true);
+
+    if (workspaceId.includes('demo')) {
+      const demoSections: AppSection[] = [
+        {
+          id: 'demo_factory',
+          workspaceId: workspaceId,
+          name: 'Fábrica Central',
+          type: 'FACTORY_STYLE',
+          order: 1,
+          isPublic: false,
+          globalStockMode: 'LOCAL',
+          expenses: [],
+          items: [
+            { id: 'f1', name: 'Coxinha de Frango', category: 'Salgados Fritos', defaultPrice: 2.50, costPrice: 1.10, defaultQty: 100 },
+            { id: 'f2', name: 'Bolinho de Aipim com Carne Seca', category: 'Salgados Fritos', defaultPrice: 3.00, costPrice: 1.40, defaultQty: 80 },
+            { id: 'f3', name: 'Kibe com Queijo', category: 'Salgados Fritos', defaultPrice: 2.50, costPrice: 1.15, defaultQty: 100 },
+            { id: 'f4', name: 'Pastel de Carne', category: 'Pastéis', defaultPrice: 2.00, costPrice: 0.90, defaultQty: 60 },
+            { id: 'f5', name: 'Pastel de Queijo', category: 'Pastéis', defaultPrice: 2.00, costPrice: 0.90, defaultQty: 60 }
+          ]
+        },
+        {
+          id: 'demo_stall',
+          workspaceId: workspaceId,
+          name: 'Barraca Centro',
+          type: 'STALL_STYLE',
+          order: 2,
+          isPublic: true,
+          globalStockMode: 'LOCAL',
+          expenses: [],
+          items: [
+            { id: 's1', name: 'Pastel Especial de Carne', category: 'Pastéis', defaultPrice: 9.00, costPrice: 3.50, defaultQty: 40 },
+            { id: 's2', name: 'Pastel de Queijo', category: 'Pastéis', defaultPrice: 8.00, costPrice: 3.00, defaultQty: 40 },
+            { id: 's3', name: 'Caldo de Cana 500ml', category: 'Bebidas', defaultPrice: 7.00, costPrice: 2.00, defaultQty: 50 },
+            { id: 's4', name: 'Refrigerante Lata', category: 'Bebidas', defaultPrice: 6.00, costPrice: 3.20, defaultQty: 30 }
+          ]
+        }
+      ];
+      setSections(demoSections);
+      setLoading(false);
+      return;
+    }
+
     const taskId = 'SYNC_CONFIG';
     nexusReport("Baixando configuração de abas...", 'START', 'NETWORK', taskId);
     

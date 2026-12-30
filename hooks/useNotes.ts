@@ -36,7 +36,10 @@ export const useNotes = (workspaceId?: string) => {
         return;
       }
       
-      if (data) setNotes(data.map(mapNote));
+      if (data) {
+        const visible = data.filter((n: any) => n.created_by_id !== '__SHIFT_LINK__' && n.created_by_id !== '__SHIFT_REPORT__');
+        setNotes(visible.map(mapNote));
+      }
     } catch (e) {
       console.warn("Erro ao buscar notas:", e);
       toast.error("Erro ao buscar notas. Verifique sua conexão.");
@@ -53,6 +56,8 @@ export const useNotes = (workspaceId?: string) => {
       const channel = supabase
         .channel(`notes_realtime_${workspaceId}`)
         .on('postgres_changes', { event: '*', schema: 'public', table: 'notes', filter: `workspace_id=eq.${workspaceId}` }, (payload) => {
+          const rec: any = payload.new || payload.old;
+          if (rec?.created_by_id === '__SHIFT_LINK__' || rec?.created_by_id === '__SHIFT_REPORT__') return;
           if (payload.eventType === 'INSERT') {
             setNotes(prev => [mapNote(payload.new), ...prev]);
           } else if (payload.eventType === 'UPDATE') {

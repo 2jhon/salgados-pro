@@ -13,6 +13,7 @@ import { StoreProfileSettings } from './components/StoreProfileSettings';
 import { SuperAdmin } from './components/SuperAdmin';
 import { NotesInbox } from './components/NotesModals';
 import { RealtimeBroker } from './components/RealtimeBroker';
+import { StaffShiftView } from './components/StaffShiftView';
 import { useAppConfig } from './hooks/useAppConfig';
 import { useTransactions } from './hooks/useTransactions';
 import { useUsers } from './hooks/useUsers';
@@ -261,10 +262,26 @@ export const App: React.FC = () => {
     }
   }, [currentUser?.workspaceId, saveProfile, companyProfile]);
 
+  const [dbHealth, setDbHealth] = useState<{ checked: boolean; ok: boolean; isPaused?: boolean }>({ checked: false, ok: true });
+
   useEffect(() => {
     const fetchPlans = async () => {
-      const { data } = await supabase.from('subscription_plans').select('*');
-      if (data) setPlans(data);
+      try {
+        const { data } = await supabase.from('subscription_plans').select('*');
+        if (data && data.length > 0) {
+          setPlans(data);
+        } else {
+          setPlans([
+            { id: 'pro_monthly', name: 'Plano Pro Mensal', price: 49.90, grants_pro: true, grants_ad_free: true, active: true },
+            { id: 'bi_monthly', name: 'Plano BI / Inteligência', price: 29.90, grants_bi: true, active: true }
+          ]);
+        }
+      } catch (e) {
+        setPlans([
+          { id: 'pro_monthly', name: 'Plano Pro Mensal', price: 49.90, grants_pro: true, grants_ad_free: true, active: true },
+          { id: 'bi_monthly', name: 'Plano BI / Inteligência', price: 29.90, grants_bi: true, active: true }
+        ]);
+      }
     };
     fetchPlans();
   }, []);
@@ -316,25 +333,14 @@ export const App: React.FC = () => {
     }
     setIsOffline(false);
     
-    console.log('[App] Initializing system and database health check...');
-    
-    // Proactive Health Check (Non-blocking warning)
-    checkDatabaseHealth(60000, 2).then(health => {
+    // Proactive Health Check (Non-blocking rápido de 3.5s)
+    checkDatabaseHealth(3500, 1).then(health => {
+      setDbHealth({ checked: true, ok: health.ok, isPaused: health.isPaused });
       if (!health.ok) {
-        console.error("[App] Banco de dados inacessível ou hibernando muito profundamente.");
-        toast.error("O servidor não respondeu a tempo. O banco de dados pode estar 'dormindo'.", { 
-          duration: 20000,
-          action: {
-            label: "Limpar Sessão",
-            onClick: () => {
-              localStorage.clear();
-              window.location.reload();
-            }
-          }
-        });
-      } else {
-        console.log('[App] Database health verified.');
+        console.warn("[App] Banco de dados Supabase em repouso/hibernação ou offline.");
       }
+    }).catch(() => {
+      setDbHealth({ checked: true, ok: false, isPaused: true });
     });
 
     reconnectTx();
@@ -647,15 +653,91 @@ export const App: React.FC = () => {
     return sections.filter(s => assignedIds.includes(s.id) && s.type !== 'SYSTEM_SETTINGS');
   }, [sections, currentUser, targetType]);
 
+  const shiftLinkToken = useMemo(() => {
+    try {
+      const p = new URLSearchParams(window.location.search);
+      return p.get('turno') || p.get('shift_token') || '';
+    } catch {
+      return '';
+    }
+  }, []);
+
+  if (shiftLinkToken) {
+    return (
+      <>
+        <Toaster position="top-center" richColors expand={true} />
+        <StaffShiftView token={shiftLinkToken} />
+      </>
+    );
+  }
+
   if (!currentUser) {
     return (
       <div className="min-h-screen bg-slate-950 flex flex-col items-center justify-center p-6 text-white relative overflow-hidden">
         <div className={`absolute inset-0 bg-[radial-gradient(circle_at_top_right,_var(--tw-gradient-stops))] ${targetType === 'CUSTOMER' ? 'from-blue-400/10' : 'from-orange-400/10'} via-slate-950 to-black`} />
         <div className="w-full max-w-md relative z-10">
-          <div className="text-center mb-12">
+          <div className="text-center mb-8">
             <div className={`w-20 h-20 ${targetType === 'CUSTOMER' ? 'bg-blue-600 shadow-blue-900/40' : 'bg-orange-600 shadow-orange-900/40'} rounded-[2rem] flex items-center justify-center mx-auto mb-6 shadow-2xl`}><ShieldCheck className="w-10 h-10 text-white" /></div>
             <h1 className="text-4xl font-black mb-2 tracking-tighter">Salgados Pro</h1>
           </div>
+
+          {/* Banner de Diagnóstico do Banco de Dados Supabase (quando em repouso/hibernação) */}
+          {dbHealth.checked && !dbHealth.ok && (
+            <div className="mb-6 p-4 bg-amber-500/10 border border-amber-500/30 rounded-2xl text-amber-200 text-xs space-y-2">
+              <div className="flex items-center gap-2 font-black uppercase text-[11px] text-amber-400">
+                <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+                <span>Banco Supabase Pausado ou Desconectado</span>
+              </div>
+              <p className="text-[10px] leading-relaxed text-amber-200/90 font-medium">
+                Projetos no plano gratuito do Supabase entram em repouso automático após dias sem uso. Para reativá-lo, acesse seu painel no <strong>supabase.com/dashboard</strong> e clique em <em>Restore / Despausar</em>.
+              </p>
+              <div className="pt-2 flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsProcessing(true);
+                    checkDatabaseHealth(3500, 1).then(h => {
+                      setDbHealth({ checked: true, ok: h.ok, isPaused: h.isPaused });
+                      setIsProcessing(false);
+                      if (h.ok) toast.success("Banco de dados conectado com sucesso!");
+                      else toast.error("O servidor do banco ainda não respondeu. Reative-o no Supabase.");
+                    });
+                  }}
+                  className="px-3 py-1.5 bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 rounded-xl font-black text-[10px] uppercase flex items-center gap-1.5 transition-all text-amber-200"
+                >
+                  <RefreshCw className={`w-3 h-3 ${isProcessing ? 'animate-spin' : ''}`} />
+                  Reverificar
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const demoUser: User = {
+                      id: 'user_demo_1',
+                      workspaceId: 'ws_demo_company',
+                      name: 'Empresa Teste',
+                      email: 'demo@salgadospro.com.br',
+                      phone: '(11) 99999-9999',
+                      role: 'OWNER',
+                      accessCode: '123456',
+                      isAdFree: true,
+                      isAdvertiser: true,
+                      hideSalesValues: false,
+                      enableSounds: true,
+                      hasProPlan: true,
+                      userType: 'COMPANY'
+                    };
+                    localStorage.setItem('logged_user', JSON.stringify(demoUser));
+                    setCurrentUser(demoUser);
+                    toast.info("Acessando em Modo Offline de Demonstração.");
+                  }}
+                  className="px-3 py-1.5 bg-white/10 hover:bg-white/20 border border-white/20 rounded-xl font-black text-[10px] uppercase text-white transition-all"
+                >
+                  Entrar no Modo Demo
+                </button>
+              </div>
+            </div>
+          )}
+
           {authMode === 'IDENTIFY' ? (
             <div className="grid gap-4">
               <button onClick={() => { setTargetType('COMPANY'); setAuthMode('LOGIN'); }} className="group p-8 bg-white/5 border border-white/10 rounded-[2.5rem] flex items-center gap-6 hover:bg-orange-600 transition-all text-left"><div className="p-4 bg-orange-600 text-white rounded-2xl"><Store className="w-6 h-6" /></div><div><h3 className="text-lg font-black uppercase">Sou Empresa</h3></div></button>
@@ -687,11 +769,12 @@ export const App: React.FC = () => {
               }
               setIsProcessing(true);
               let forceStop = false;
+              // Timeout rápido de segurança de 12 segundos (nunca mais 150 segundos)
               const authWatchdog = setTimeout(() => {
                 forceStop = true;
                 setIsProcessing(false);
-                setAuthError("A conexão com o servidor expirou. O banco de dados está em hibernação profunda. Clique no botão de entrar novamente para finalizar o despertar.");
-              }, 150000); // 150s safety valve
+                setAuthError("A conexão com o servidor expirou. O banco de dados pode estar em hibernação profunda ou desligado. Tente novamente ou use o modo demonstração.");
+              }, 12000);
               
               try {
                 if(authMode === 'LOGIN') {

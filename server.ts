@@ -1,6 +1,7 @@
 import express from "express";
 import { createServer as createViteServer } from "vite";
 import path from "path";
+import crypto from "crypto";
 import { MercadoPagoConfig, Preference, OAuth } from 'mercadopago';
 import * as dotenv from 'dotenv';
 import { createClient } from '@supabase/supabase-js';
@@ -51,6 +52,59 @@ async function startServer() {
   // API routes
   app.get("/api/health", (req, res) => {
     res.json({ status: "ok" });
+  });
+
+  app.get("/api/db-status", async (req, res) => {
+    try {
+      const supabase = getSupabaseAdmin();
+      if (!supabase) return res.json({ ok: false, error: "Supabase Admin não inicializado" });
+      
+      const timeoutPromise = new Promise((_, reject) => setTimeout(() => reject(new Error("Timeout")), 3000));
+      const dbPromise = supabase.from('users').select('id').limit(1);
+      
+      const result: any = await Promise.race([dbPromise, timeoutPromise]);
+      if (result?.error) {
+        return res.json({ ok: false, error: result.error.message, code: result.error.code });
+      }
+      return res.json({ ok: true });
+    } catch (e: any) {
+      return res.json({ ok: false, error: e.message || String(e), isDown: true });
+    }
+  });
+
+  app.post("/api/auth/find-user", async (req, res) => {
+    const { identifier } = req.body;
+    if (!identifier) return res.status(400).json({ users: [], error: "Identificador não fornecido" });
+
+    try {
+      const supabase = getSupabaseAdmin();
+      if (!supabase) return res.json({ users: [] });
+
+      const clean = String(identifier).trim();
+      const isEmail = clean.includes('@');
+      const phoneDigits = clean.replace(/\D/g, '');
+
+      let query = supabase.from('users').select('*');
+      if (isEmail) {
+        query = query.eq('email', clean.toLowerCase());
+      } else if (phoneDigits) {
+        query = query.or(`phone.eq.${phoneDigits},phone.eq.55${phoneDigits}`);
+      } else {
+        query = query.eq('email', clean.toLowerCase());
+      }
+
+      // Timeout ágil de 4s para não travar a resposta
+      const timeoutPromise = new Promise((_, reject) => setTimeout(() => reject(new Error("DB Timeout")), 4000));
+      const response: any = await Promise.race([query, timeoutPromise]);
+
+      if (response?.data) {
+        return res.json({ users: response.data });
+      }
+      return res.json({ users: [] });
+    } catch (e: any) {
+      console.warn("[API find-user] Erro ao buscar usuário:", e.message || e);
+      return res.json({ users: [], error: e.message });
+    }
   });
 
   // Rota para criar preferência de pagamento (Checkout Pro)
@@ -1216,6 +1270,573 @@ async function startServer() {
           </body>
         </html>
       `);
+    }
+  });
+
+  // ==========================================
+  // LINKS DE TURNO PARA FUNCIONÁRIOS (WHATSAPP)
+  // ==========================================
+
+  const isMissingTableError = (err: any) => {
+    const code = String(err?.code || '');
+    const msg = String(err?.message || '').toLowerCase();
+    return code === '42P01' || code === 'PGRST205' || msg.includes('could not find the table') || msg.includes('does not exist');
+  };
+
+  const verifyWorkspaceCaller = async (req: any, res: any, expectedWorkspaceId: string) => {
+    const supabase = getSupabaseAdmin();
+    if (!supabase) {
+      res.status(500).json({ error: "Banco de dados indisponível no servidor." });
+      return null;
+    }
+
+    const authHeader = String(req.headers.authorization || '');
+    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    if (!token) {
+      res.status(401).json({ error: "Sessão não autenticada. Faça login novamente." });
+      return null;
+    }
+
+    const { data: authData, error: authError } = await supabase.auth.getUser(token);
+    if (authError || !authData?.user) {
+      res.status(401).json({ error: "Token de sessão inválido ou expirado." });
+      return null;
+    }
+
+    const authUser = authData.user;
+    const isSuperAdmin = ['hacker3d22@gmail.com', 'brasilanonymous66@gmail.com'].includes((authUser.email || '').toLowerCase());
+
+    let callerProfile: any = null;
+    const { data: byAuthId } = await supabase
+      .from('users')
+      .select('id, workspace_id, role, name, assigned_section_id, email')
+      .eq('auth_id', authUser.id)
+      .limit(1);
+    callerProfile = byAuthId?.[0] || null;
+
+    if (!callerProfile && authUser.email) {
+      const { data: byEmail } = await supabase
+        .from('users')
+        .select('id, workspace_id, role, name, assigned_section_id, email')
+        .eq('email', authUser.email.toLowerCase())
+        .limit(1);
+      callerProfile = byEmail?.[0] || null;
+    }
+
+    if (!callerProfile && !isSuperAdmin) {
+      res.status(403).json({ error: "Perfil de usuário não autorizado." });
+      return null;
+    }
+
+    const cleanTargetWs = String(expectedWorkspaceId || '').trim().toLowerCase();
+    const callerWs = String(callerProfile?.workspace_id || '').trim().toLowerCase();
+
+    if (!isSuperAdmin && (!cleanTargetWs || callerWs !== cleanTargetWs)) {
+      res.status(403).json({ error: "Acesso negado para este workspace." });
+      return null;
+    }
+
+    if (!isSuperAdmin && callerProfile?.role === 'CUSTOMER') {
+      res.status(403).json({ error: "Clientes não podem gerenciar links de turno." });
+      return null;
+    }
+
+    return { supabase, caller: callerProfile, isSuperAdmin };
+  };
+
+  const mapShiftLinkRecord = (row: any) => ({
+    id: String(row.id),
+    workspaceId: String(row.workspace_id || '').trim().toLowerCase(),
+    managerId: String(row.manager_id || ''),
+    managerName: row.manager_name || undefined,
+    sectionId: String(row.section_id || ''),
+    sectionName: row.section_name || undefined,
+    token: String(row.token || ''),
+    isActive: !!row.is_active,
+    createdAt: row.created_at,
+    revokedAt: row.revoked_at || undefined
+  });
+
+  const mapShiftReportRecord = (row: any) => ({
+    id: String(row.id),
+    workspaceId: String(row.workspace_id || '').trim().toLowerCase(),
+    linkId: String(row.link_id || ''),
+    managerId: String(row.manager_id || ''),
+    sectionId: String(row.section_id || ''),
+    sectionName: row.section_name || undefined,
+    staffName: String(row.staff_name || 'Funcionário'),
+    needsNotes: String(row.needs_notes || ''),
+    wasteItems: Array.isArray(row.waste_items) ? row.waste_items : [],
+    leftoverItems: Array.isArray(row.leftover_items) ? row.leftover_items : [],
+    status: row.status || 'PENDING',
+    appliedBy: row.applied_by || undefined,
+    appliedAt: row.applied_at || undefined,
+    createdAt: row.created_at
+  });
+
+  // Fallback helpers using `notes` table when SQL migration hasn't been executed yet
+  const fetchFallbackLinks = async (supabase: any, filter: { workspaceId?: string; token?: string }) => {
+    let q = supabase.from('notes').select('*').eq('created_by_id', '__SHIFT_LINK__').order('created_at', { ascending: false }).limit(200);
+    if (filter.workspaceId) q = q.eq('workspace_id', filter.workspaceId);
+    const { data, error } = await q;
+    if (error || !data) return [];
+    const parsed = data.map((n: any) => {
+      try {
+        const obj = JSON.parse(n.content);
+        return { ...obj, id: obj.id || String(n.id), _noteId: String(n.id), created_at: obj.created_at || n.created_at };
+      } catch {
+        return null;
+      }
+    }).filter(Boolean);
+    if (filter.token) return parsed.filter((l: any) => l.token === filter.token);
+    return parsed;
+  };
+
+  const fetchFallbackReports = async (supabase: any, workspaceId: string) => {
+    const { data, error } = await supabase
+      .from('notes')
+      .select('*')
+      .eq('workspace_id', workspaceId)
+      .eq('created_by_id', '__SHIFT_REPORT__')
+      .order('created_at', { ascending: false })
+      .limit(100);
+    if (error || !data) return [];
+    return data.map((n: any) => {
+      try {
+        const obj = JSON.parse(n.content);
+        return { ...obj, id: obj.id || String(n.id), _noteId: String(n.id), created_at: obj.created_at || n.created_at };
+      } catch {
+        return null;
+      }
+    }).filter(Boolean);
+  };
+
+  // Authenticated: Get or create active shift link for a manager + section
+  app.post("/api/shift-links/get-or-create", async (req, res) => {
+    const { workspaceId, managerId, sectionId, regenerate } = req.body || {};
+    const cleanWs = String(workspaceId || '').trim().toLowerCase();
+    const cleanManagerId = String(managerId || '').trim();
+    const cleanSectionId = String(sectionId || '').trim();
+
+    if (!cleanWs || !cleanManagerId || !cleanSectionId) {
+      return res.status(400).json({ error: "workspaceId, managerId e sectionId são obrigatórios." });
+    }
+
+    try {
+      const authCtx = await verifyWorkspaceCaller(req, res, cleanWs);
+      if (!authCtx) return;
+      const { supabase, caller, isSuperAdmin } = authCtx;
+
+      // Managers can only generate/regenerate links for themselves and sections assigned to them
+      if (!isSuperAdmin && caller?.role !== 'OWNER') {
+        if (String(caller.id) !== cleanManagerId) {
+          return res.status(403).json({ error: "Gerentes só podem gerenciar o próprio link." });
+        }
+        const rawAssigned = caller.assigned_section_id;
+        const assignedList: string[] = Array.isArray(rawAssigned)
+          ? rawAssigned.map(String)
+          : (typeof rawAssigned === 'string' && rawAssigned.trim() ? rawAssigned.split(',').map((s: string) => s.trim()) : []);
+        if (!assignedList.includes(cleanSectionId)) {
+          return res.status(403).json({ error: "Esta aba não está vinculada à sua conta." });
+        }
+      }
+
+      const [{ data: mgrRow }, { data: secRow }] = await Promise.all([
+        supabase.from('users').select('id, name, workspace_id').eq('id', cleanManagerId).maybeSingle(),
+        supabase.from('app_config').select('id, name, workspace_id').eq('id', cleanSectionId).maybeSingle()
+      ]);
+
+      if (!mgrRow || String(mgrRow.workspace_id || '').trim().toLowerCase() !== cleanWs) {
+        return res.status(404).json({ error: "Gerente não encontrado neste workspace." });
+      }
+      if (!secRow || String(secRow.workspace_id || '').trim().toLowerCase() !== cleanWs) {
+        return res.status(404).json({ error: "Aba/Seção não encontrada neste workspace." });
+      }
+
+      // Check existing table
+      const { data: existingLinks, error: selErr } = await supabase
+        .from('manager_shift_links')
+        .select('*')
+        .eq('workspace_id', cleanWs)
+        .eq('manager_id', cleanManagerId)
+        .eq('section_id', cleanSectionId)
+        .eq('is_active', true)
+        .order('created_at', { ascending: false })
+        .limit(1);
+
+      if (!selErr) {
+        if (existingLinks && existingLinks.length > 0 && !regenerate) {
+          return res.json({ link: mapShiftLinkRecord(existingLinks[0]) });
+        }
+
+        if (regenerate) {
+          await supabase
+            .from('manager_shift_links')
+            .update({ is_active: false, revoked_at: new Date().toISOString() })
+            .eq('workspace_id', cleanWs)
+            .eq('manager_id', cleanManagerId)
+            .eq('section_id', cleanSectionId)
+            .eq('is_active', true);
+        }
+
+        const token = crypto.randomBytes(24).toString('hex');
+        const { data: inserted, error: insErr } = await supabase
+          .from('manager_shift_links')
+          .insert([{
+            workspace_id: cleanWs,
+            manager_id: cleanManagerId,
+            manager_name: mgrRow.name,
+            section_id: cleanSectionId,
+            section_name: secRow.name,
+            token,
+            is_active: true
+          }])
+          .select()
+          .single();
+
+        if (insErr) throw insErr;
+        return res.json({ link: mapShiftLinkRecord(inserted) });
+      }
+
+      if (!isMissingTableError(selErr)) throw selErr;
+
+      // Fallback via notes table
+      const fbLinks = await fetchFallbackLinks(supabase, { workspaceId: cleanWs });
+      const activeFb = fbLinks.find((l: any) => l.manager_id === cleanManagerId && l.section_id === cleanSectionId && l.is_active);
+      if (activeFb && !regenerate) {
+        return res.json({ link: mapShiftLinkRecord(activeFb) });
+      }
+
+      if (regenerate) {
+        const toRevoke = fbLinks.filter((l: any) => l.manager_id === cleanManagerId && l.section_id === cleanSectionId && l.is_active);
+        for (const oldLink of toRevoke) {
+          const updatedPayload = { ...oldLink, is_active: false, revoked_at: new Date().toISOString() };
+          delete updatedPayload._noteId;
+          await supabase.from('notes').update({ content: JSON.stringify(updatedPayload) }).eq('id', oldLink._noteId);
+        }
+      }
+
+      const newId = crypto.randomUUID();
+      const token = crypto.randomBytes(24).toString('hex');
+      const linkObj = {
+        id: newId,
+        workspace_id: cleanWs,
+        manager_id: cleanManagerId,
+        manager_name: mgrRow.name,
+        section_id: cleanSectionId,
+        section_name: secRow.name,
+        token,
+        is_active: true,
+        created_at: new Date().toISOString()
+      };
+
+      const { error: fbInsErr } = await supabase.from('notes').insert([{
+        workspace_id: cleanWs,
+        created_by_id: '__SHIFT_LINK__',
+        created_by_name: 'Sistema Turno',
+        content: JSON.stringify(linkObj),
+        type: 'LOG',
+        is_read: true
+      }]);
+      if (fbInsErr) throw fbInsErr;
+
+      return res.json({ link: mapShiftLinkRecord(linkObj) });
+    } catch (e: any) {
+      console.error("[ShiftLink get-or-create] Erro:", e);
+      return res.status(500).json({ error: e.message || "Erro ao gerar link do turno." });
+    }
+  });
+
+  // Public (token-protected): Load safe shift context & section products for employee
+  app.get("/api/shift-link/:token", async (req, res) => {
+    const token = String(req.params.token || '').trim();
+    if (!/^[a-f0-9]{24,64}$/i.test(token)) {
+      return res.status(400).json({ error: "Link inválido." });
+    }
+
+    try {
+      const supabase = getSupabaseAdmin();
+      if (!supabase) return res.status(500).json({ error: "Servidor indisponível." });
+
+      let linkRow: any = null;
+      const { data: dbLink, error: linkErr } = await supabase
+        .from('manager_shift_links')
+        .select('*')
+        .eq('token', token)
+        .eq('is_active', true)
+        .maybeSingle();
+
+      if (!linkErr) {
+        linkRow = dbLink;
+      } else if (isMissingTableError(linkErr)) {
+        const fbLinks = await fetchFallbackLinks(supabase, { token });
+        linkRow = fbLinks.find((l: any) => l.is_active) || null;
+      } else {
+        throw linkErr;
+      }
+
+      if (!linkRow) {
+        return res.status(404).json({ error: "Link expirado ou desativado pelo gerente. Peça um novo link pelo WhatsApp." });
+      }
+
+      const [{ data: secData }, { data: storeData }] = await Promise.all([
+        supabase.from('app_config').select('id, name, type, items').eq('id', linkRow.section_id).maybeSingle(),
+        supabase.from('store_profiles').select('name, logo_url').eq('workspace_id', linkRow.workspace_id).limit(1).maybeSingle()
+      ]);
+
+      if (!secData) {
+        return res.status(404).json({ error: "Aba vinculada a este link não foi encontrada." });
+      }
+
+      const rawItems = Array.isArray(secData.items) ? secData.items : [];
+      // Expose strictly non-financial item fields (no prices, no costs)
+      const safeItems = rawItems.map((it: any) => ({
+        id: String(it.id),
+        name: String(it.name || 'Item'),
+        category: it.category ? String(it.category) : 'Geral',
+        imageUrl: it.imageUrl || undefined
+      }));
+
+      return res.json({
+        linkId: String(linkRow.id),
+        sectionId: String(secData.id),
+        sectionName: String(secData.name || linkRow.section_name || 'Barraca'),
+        sectionType: String(secData.type || 'STALL_STYLE'),
+        managerName: String(linkRow.manager_name || 'Gerente'),
+        storeName: String(storeData?.name || 'Salgados Pro'),
+        storeLogo: storeData?.logo_url || undefined,
+        items: safeItems
+      });
+    } catch (e: any) {
+      console.error("[ShiftLink GET] Erro:", e);
+      return res.status(500).json({ error: "Erro ao carregar dados do turno." });
+    }
+  });
+
+  // Public (token-protected): Submit shift report (needs + waste/used + leftovers)
+  app.post("/api/shift-link/:token/submit", async (req, res) => {
+    const token = String(req.params.token || '').trim();
+    if (!/^[a-f0-9]{24,64}$/i.test(token)) {
+      return res.status(400).json({ error: "Link inválido." });
+    }
+
+    const { staffName, needsNotes, wasteItems, leftoverItems } = req.body || {};
+    const cleanStaffName = String(staffName || '').trim().slice(0, 80);
+    const cleanNeedsNotes = String(needsNotes || '').trim().slice(0, 1000);
+
+    if (!cleanStaffName) {
+      return res.status(400).json({ error: "Informe seu nome antes de enviar." });
+    }
+
+    try {
+      const supabase = getSupabaseAdmin();
+      if (!supabase) return res.status(500).json({ error: "Servidor indisponível." });
+
+      let linkRow: any = null;
+      let usingFallback = false;
+
+      const { data: dbLink, error: linkErr } = await supabase
+        .from('manager_shift_links')
+        .select('*')
+        .eq('token', token)
+        .eq('is_active', true)
+        .maybeSingle();
+
+      if (!linkErr) {
+        linkRow = dbLink;
+      } else if (isMissingTableError(linkErr)) {
+        usingFallback = true;
+        const fbLinks = await fetchFallbackLinks(supabase, { token });
+        linkRow = fbLinks.find((l: any) => l.is_active) || null;
+      } else {
+        throw linkErr;
+      }
+
+      if (!linkRow) {
+        return res.status(404).json({ error: "Este link não está mais ativo. Solicite um novo ao gerente." });
+      }
+
+      const { data: secData } = await supabase
+        .from('app_config')
+        .select('id, name, items')
+        .eq('id', linkRow.section_id)
+        .maybeSingle();
+
+      if (!secData) {
+        return res.status(404).json({ error: "Seção não encontrada." });
+      }
+
+      const validItemsMap = new Map<string, string>();
+      (Array.isArray(secData.items) ? secData.items : []).forEach((it: any) => {
+        validItemsMap.set(String(it.id), String(it.name || 'Item'));
+      });
+
+      const sanitizedWaste: Array<{ itemId: string; itemName: string; qty: number; kind: 'WASTE' | 'USED' }> = [];
+      if (Array.isArray(wasteItems)) {
+        for (const w of wasteItems) {
+          const itemId = String(w?.itemId || '');
+          const officialName = validItemsMap.get(itemId);
+          const qty = Number(w?.qty);
+          const kind = w?.kind === 'USED' ? 'USED' : 'WASTE';
+          if (officialName && Number.isFinite(qty) && qty > 0 && qty <= 100000) {
+            sanitizedWaste.push({ itemId, itemName: officialName, qty, kind });
+          }
+        }
+      }
+
+      const sanitizedLeftovers: Array<{ itemId: string; itemName: string; qty: number }> = [];
+      if (Array.isArray(leftoverItems)) {
+        for (const l of leftoverItems) {
+          const itemId = String(l?.itemId || '');
+          const officialName = validItemsMap.get(itemId);
+          const qty = Number(l?.qty);
+          if (officialName && Number.isFinite(qty) && qty >= 0 && qty <= 100000) {
+            sanitizedLeftovers.push({ itemId, itemName: officialName, qty });
+          }
+        }
+      }
+
+      if (!cleanNeedsNotes && sanitizedWaste.length === 0 && sanitizedLeftovers.length === 0) {
+        return res.status(400).json({ error: "Preencha pelo menos uma anotação, desperdício/uso ou sobra." });
+      }
+
+      if (!usingFallback) {
+        const { data: inserted, error: insErr } = await supabase
+          .from('staff_shift_reports')
+          .insert([{
+            workspace_id: linkRow.workspace_id,
+            link_id: String(linkRow.id),
+            manager_id: String(linkRow.manager_id),
+            section_id: String(linkRow.section_id),
+            section_name: String(secData.name || linkRow.section_name || ''),
+            staff_name: cleanStaffName,
+            needs_notes: cleanNeedsNotes,
+            waste_items: sanitizedWaste,
+            leftover_items: sanitizedLeftovers,
+            status: 'PENDING'
+          }])
+          .select()
+          .single();
+
+        if (!insErr && inserted) {
+          return res.json({ success: true, report: mapShiftReportRecord(inserted) });
+        }
+        if (insErr && !isMissingTableError(insErr)) throw insErr;
+      }
+
+      // Fallback storage in notes table
+      const newReportObj = {
+        id: crypto.randomUUID(),
+        workspace_id: String(linkRow.workspace_id),
+        link_id: String(linkRow.id),
+        manager_id: String(linkRow.manager_id),
+        section_id: String(linkRow.section_id),
+        section_name: String(secData.name || linkRow.section_name || ''),
+        staff_name: cleanStaffName,
+        needs_notes: cleanNeedsNotes,
+        waste_items: sanitizedWaste,
+        leftover_items: sanitizedLeftovers,
+        status: 'PENDING',
+        created_at: new Date().toISOString()
+      };
+
+      const { error: fbInsErr } = await supabase.from('notes').insert([{
+        workspace_id: linkRow.workspace_id,
+        created_by_id: '__SHIFT_REPORT__',
+        created_by_name: cleanStaffName,
+        content: JSON.stringify(newReportObj),
+        type: 'LOG',
+        is_read: true
+      }]);
+      if (fbInsErr) throw fbInsErr;
+
+      return res.json({ success: true, report: mapShiftReportRecord(newReportObj) });
+    } catch (e: any) {
+      console.error("[ShiftLink SUBMIT] Erro:", e);
+      return res.status(500).json({ error: e.message || "Erro ao enviar anotação do turno." });
+    }
+  });
+
+  // Authenticated: Fetch pending shift reports for a section/workspace
+  app.get("/api/shift-reports/pending", async (req, res) => {
+    const cleanWs = String(req.query.workspaceId || '').trim().toLowerCase();
+    const cleanSectionId = String(req.query.sectionId || '').trim();
+
+    if (!cleanWs || !cleanSectionId) {
+      return res.status(400).json({ error: "workspaceId e sectionId são obrigatórios." });
+    }
+
+    try {
+      const authCtx = await verifyWorkspaceCaller(req, res, cleanWs);
+      if (!authCtx) return;
+      const { supabase } = authCtx;
+
+      const { data, error } = await supabase
+        .from('staff_shift_reports')
+        .select('*')
+        .eq('workspace_id', cleanWs)
+        .eq('section_id', cleanSectionId)
+        .eq('status', 'PENDING')
+        .order('created_at', { ascending: false });
+
+      if (!error) {
+        return res.json({ reports: (data || []).map(mapShiftReportRecord) });
+      }
+      if (!isMissingTableError(error)) throw error;
+
+      const fbReports = await fetchFallbackReports(supabase, cleanWs);
+      const pendingFb = fbReports.filter((r: any) => r.section_id === cleanSectionId && r.status === 'PENDING');
+      return res.json({ reports: pendingFb.map(mapShiftReportRecord) });
+    } catch (e: any) {
+      console.error("[ShiftReports pending] Erro:", e);
+      return res.status(500).json({ error: e.message || "Erro ao consultar contagens pendentes." });
+    }
+  });
+
+  // Authenticated: Mark a shift report as APPLIED or DISMISSED
+  app.post("/api/shift-reports/:id/resolve", async (req, res) => {
+    const reportId = String(req.params.id || '').trim();
+    const { workspaceId, status, appliedBy } = req.body || {};
+    const cleanWs = String(workspaceId || '').trim().toLowerCase();
+    const targetStatus = status === 'DISMISSED' ? 'DISMISSED' : 'APPLIED';
+
+    if (!reportId || !cleanWs) {
+      return res.status(400).json({ error: "ID do apontamento e workspaceId são obrigatórios." });
+    }
+
+    try {
+      const authCtx = await verifyWorkspaceCaller(req, res, cleanWs);
+      if (!authCtx) return;
+      const { supabase, caller } = authCtx;
+
+      const resolverName = String(appliedBy || caller?.name || 'Gerente');
+      const nowIso = new Date().toISOString();
+
+      const { data, error } = await supabase
+        .from('staff_shift_reports')
+        .update({ status: targetStatus, applied_by: resolverName, applied_at: nowIso })
+        .eq('id', reportId)
+        .eq('workspace_id', cleanWs)
+        .select()
+        .maybeSingle();
+
+      if (!error && data) {
+        return res.json({ success: true, report: mapShiftReportRecord(data) });
+      }
+      if (error && !isMissingTableError(error)) throw error;
+
+      const fbReports = await fetchFallbackReports(supabase, cleanWs);
+      const target = fbReports.find((r: any) => r.id === reportId);
+      if (!target) return res.status(404).json({ error: "Apontamento não encontrado." });
+
+      const updatedPayload = { ...target, status: targetStatus, applied_by: resolverName, applied_at: nowIso };
+      delete updatedPayload._noteId;
+      await supabase.from('notes').update({ content: JSON.stringify(updatedPayload) }).eq('id', target._noteId);
+
+      return res.json({ success: true, report: mapShiftReportRecord(updatedPayload) });
+    } catch (e: any) {
+      console.error("[ShiftReports resolve] Erro:", e);
+      return res.status(500).json({ error: e.message || "Erro ao atualizar apontamento." });
     }
   });
 

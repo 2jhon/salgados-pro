@@ -309,8 +309,22 @@ export const Factory: React.FC<FactoryProps> = ({
     setIsSaving(true);
     try {
       let success = true;
-      if (wasteModal.item.trackStock && sections.some(s => s.type === 'STOCK_STYLE' && s.globalStockMode === 'LOCAL')) {
-         success = await updateStockAtomic(section.id, [{ id: wasteModal.item.id, quantity: -qtyNum }]);
+      const normalize = (s: string) => s.trim().toLowerCase();
+      const targetName = normalize(wasteModal.item.name);
+      const isStrictlyLocal = sections.some(s => s.type === 'STOCK_STYLE' && s.globalStockMode === 'LOCAL');
+      let stockSection = sections.find(
+        s => s.type === 'STOCK_STYLE' && s.globalStockMode === 'LOCAL' && s.linkedSectionId === section.id && s.items.some(i => normalize(i.name) === targetName)
+      );
+      if (!stockSection && !isStrictlyLocal) {
+        stockSection = sections.find(
+          s => s.type === 'STOCK_STYLE' && s.globalStockMode === 'GLOBAL' && s.items.some(i => normalize(i.name) === targetName)
+        );
+      }
+      const resolvedStockItem = stockSection?.items.find(i => normalize(i.name) === targetName);
+      if (stockSection && resolvedStockItem) {
+         success = await updateStockAtomic(stockSection.id, [{ id: resolvedStockItem.id, quantity: qtyNum }]);
+      } else if (wasteModal.item.trackStock && isStrictlyLocal) {
+         success = await updateStockAtomic(section.id, [{ id: wasteModal.item.id, quantity: qtyNum }]);
       }
 
       if (success) {
