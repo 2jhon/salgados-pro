@@ -12,11 +12,30 @@ dotenv.config();
 // Configuração do Supabase Admin para atualizar os tokens das lojas
 let supabaseAdmin: any = null;
 
+const FALLBACK_SUPABASE_URL = 'https://vvxvwntjwjzalzjiwrmm.supabase.co';
+const FALLBACK_SUPABASE_SERVICE_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InZ2eHZ3bnRqd2p6YWx6aml3cm1tIiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImlhdCI6MTc2NjA5OTIyNywiZXhwIjoyMDgxNjc1MjI3fQ.KGjXwoLbnfycQOdHLSy564ujtnx2LopIgAGNg1Vo63E';
+
+const cleanEnvVal = (val?: string) => (val || '').trim().replace(/^["']|["']$/g, '');
+
 function getSupabaseAdmin() {
   if (!supabaseAdmin) {
     // Forçamos a URL e a Service Key do projeto para garantir consistência total
-    const supabaseUrl = process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL || 'https://vvxvwntjwjzalzjiwrmm.supabase.co';
-    const supabaseServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.VITE_SUPABASE_SERVICE_ROLE_KEY || 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InZ2eHZ3bnRqd2p6YWx6aml3cm1tIiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImlhdCI6MTc2NjA5OTIyNywiZXhwIjoyMDgxNjc1MjI3fQ.KGjXwoLbnfycQOdHLSy564ujtnx2LopIgAGNg1Vo63E';
+    const supabaseUrl = cleanEnvVal(process.env.VITE_SUPABASE_URL) || cleanEnvVal(process.env.SUPABASE_URL) || FALLBACK_SUPABASE_URL;
+    let supabaseServiceKey = cleanEnvVal(process.env.SUPABASE_SERVICE_ROLE_KEY) || cleanEnvVal(process.env.VITE_SUPABASE_SERVICE_ROLE_KEY) || FALLBACK_SUPABASE_SERVICE_KEY;
+
+    // Se a key da hospedagem estiver truncada/inválida ou for de outro projeto enquanto usa o mesmo Supabase URL, usa a do projeto
+    if (supabaseUrl.includes('vvxvwntjwjzalzjiwrmm')) {
+      try {
+        const parts = supabaseServiceKey.split('.');
+        const payload = parts.length === 3 ? JSON.parse(Buffer.from(parts[1], 'base64').toString()) : null;
+        if (!payload || payload.ref !== 'vvxvwntjwjzalzjiwrmm' || payload.role !== 'service_role') {
+          console.warn("[Kernel] SUPABASE_SERVICE_ROLE_KEY da hospedagem incompatível; usando fallback do projeto.");
+          supabaseServiceKey = FALLBACK_SUPABASE_SERVICE_KEY;
+        }
+      } catch {
+        supabaseServiceKey = FALLBACK_SUPABASE_SERVICE_KEY;
+      }
+    }
 
     try {
       supabaseAdmin = createClient(supabaseUrl, supabaseServiceKey, {
@@ -32,7 +51,7 @@ function getSupabaseAdmin() {
 }
 
 const app = express();
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 
 app.set('trust proxy', true);
 app.use(express.json());
@@ -258,10 +277,12 @@ async function startServer() {
     const { userId, authId, pin } = req.body;
     if (!userId || !authId || !pin) return res.status(400).json({ error: "Missing parameters" });
     try {
+      const supabaseAdmin = getSupabaseAdmin();
       const { data: user, error: fetchErr } = await supabaseAdmin.from('users').select('access_code').eq('id', userId).single();
       if (fetchErr) throw fetchErr;
       if (String(user.access_code).trim() !== String(pin).trim()) throw new Error("Invalid access code for relink");
       
+      await supabaseAdmin.auth.admin.updateUserById(authId, { password: String(pin).trim(), email_confirm: true }).catch(() => {});
       const { data, error } = await supabaseAdmin.from('users').update({ auth_id: authId }).eq('id', userId).select();
       if (error) throw error;
       res.json({ success: true, user: data[0] });
@@ -271,16 +292,75 @@ async function startServer() {
   });
 
   app.post("/api/auth/force-sync-pin", async (req, res) => {
-    const { userId, pin } = req.body;
+    const { userId, pin } = req.body || {};
+    const cleanPin = String(pin || '').trim();
+    if (!userId || cleanPin.length < 4) {
+      return res.status(400).json({ error: "Parâmetros inválidos para sincronização." });
+    }
     try {
-       const { data: user } = await supabaseAdmin.from('users').select('auth_id, access_code').eq('id', userId).single();
-       if (!user || String(user.access_code).trim() !== String(pin).trim() || !user.auth_id) {
-           return res.status(400).json({ error: "Invalid pin or auth_id not found" });
+       const supabaseAdmin = getSupabaseAdmin();
+       const { data: user } = await supabaseAdmin
+         .from('users')
+         .select('id, auth_id, access_code, email, phone')
+         .eq('id', userId)
+         .maybeSingle();
+
+       if (!user || String(user.access_code || '').trim() !== cleanPin) {
+           return res.status(400).json({ error: "PIN incompatível ou usuário não encontrado." });
        }
-       const { error } = await supabaseAdmin.auth.admin.updateUserById(user.auth_id, { password: pin });
-       if (error) throw error;
-       res.json({ success: true });
+
+       const cleanPhone = String(user.phone || '').replace(/\D/g, '');
+       const targetEmail = (user.email && String(user.email).includes('@')
+         ? String(user.email).trim()
+         : `${cleanPhone || user.id}@salgados.app`).toLowerCase();
+
+       // 1. Se já possui auth_id, tenta atualizar senha e confirmar e-mail
+       if (user.auth_id) {
+         const { data: updData, error: updErr } = await supabaseAdmin.auth.admin.updateUserById(user.auth_id, {
+           password: cleanPin,
+           email_confirm: true
+         });
+         if (!updErr && updData?.user) {
+           return res.json({ success: true, email: (updData.user.email || targetEmail).toLowerCase() });
+         }
+       }
+
+       // 2. Se auth_id for nulo ou inexistente no Auth, cria ou localiza no Auth e vincula
+       const { data: created, error: createErr } = await supabaseAdmin.auth.admin.createUser({
+         email: targetEmail,
+         password: cleanPin,
+         email_confirm: true
+       });
+
+       if (!createErr && created?.user?.id) {
+         await supabaseAdmin.from('users').update({ auth_id: created.user.id }).eq('id', user.id);
+         return res.json({ success: true, email: targetEmail });
+       }
+
+       // 3. Se o e-mail já existir em auth.users sem link em public.users, localiza e atualiza
+       let foundAuthUser: any = null;
+       let page = 1;
+       while (page <= 10 && !foundAuthUser) {
+         const { data: listData } = await supabaseAdmin.auth.admin.listUsers({ page, perPage: 200 });
+         const batch = listData?.users || [];
+         foundAuthUser = batch.find((au: any) => String(au.email || '').toLowerCase() === targetEmail) || null;
+         if (batch.length < 200) break;
+         page++;
+       }
+
+       if (foundAuthUser?.id) {
+         const { error: fixErr } = await supabaseAdmin.auth.admin.updateUserById(foundAuthUser.id, {
+           password: cleanPin,
+           email_confirm: true
+         });
+         if (fixErr) throw fixErr;
+         await supabaseAdmin.from('users').update({ auth_id: foundAuthUser.id }).eq('id', user.id);
+         return res.json({ success: true, email: targetEmail });
+       }
+
+       throw createErr || new Error("Não foi possível sincronizar a conta de autenticação.");
     } catch (e: any) {
+       console.error("[Auth force-sync-pin] Erro:", e?.message || e);
        res.status(500).json({ error: e.message });
     }
   });
@@ -1297,38 +1377,63 @@ async function startServer() {
       return null;
     }
 
-    const { data: authData, error: authError } = await supabase.auth.getUser(token);
+    let { data: authData, error: authError } = await supabase.auth.getUser(token);
+    if (authError && String(authError.message || '').toLowerCase().includes('invalid api key')) {
+      const fallbackAdmin = createClient(FALLBACK_SUPABASE_URL, FALLBACK_SUPABASE_SERVICE_KEY, {
+        auth: { persistSession: false, autoRefreshToken: false }
+      });
+      const retry = await fallbackAdmin.auth.getUser(token);
+      if (!retry.error && retry.data?.user) {
+        authData = retry.data;
+        authError = null;
+      }
+    }
+
     if (authError || !authData?.user) {
-      res.status(401).json({ error: "Token de sessão inválido ou expirado." });
+      const reason = authError?.message ? ` (${authError.message})` : '';
+      console.warn("[ShiftLink Auth] getUser falhou:", authError?.message || "Usuário ausente para token");
+      res.status(401).json({ error: `Token de sessão inválido ou expirado.${reason}` });
       return null;
     }
 
     const authUser = authData.user;
     const isSuperAdmin = ['hacker3d22@gmail.com', 'brasilanonymous66@gmail.com'].includes((authUser.email || '').toLowerCase());
+    const cleanTargetWs = String(expectedWorkspaceId || '').trim().toLowerCase();
 
-    let callerProfile: any = null;
+    const candidates: any[] = [];
     const { data: byAuthId } = await supabase
       .from('users')
       .select('id, workspace_id, role, name, assigned_section_id, email')
-      .eq('auth_id', authUser.id)
-      .limit(1);
-    callerProfile = byAuthId?.[0] || null;
+      .eq('auth_id', authUser.id);
+    if (Array.isArray(byAuthId)) candidates.push(...byAuthId);
 
-    if (!callerProfile && authUser.email) {
+    if (authUser.email) {
       const { data: byEmail } = await supabase
         .from('users')
         .select('id, workspace_id, role, name, assigned_section_id, email')
-        .eq('email', authUser.email.toLowerCase())
-        .limit(1);
-      callerProfile = byEmail?.[0] || null;
+        .eq('email', authUser.email.toLowerCase());
+      if (Array.isArray(byEmail)) {
+        for (const row of byEmail) {
+          if (!candidates.some(c => String(c.id) === String(row.id))) candidates.push(row);
+        }
+      }
     }
+
+    const roleScore = (u: any) => {
+      const wsMatch = cleanTargetWs && String(u.workspace_id || '').trim().toLowerCase() === cleanTargetWs ? 10 : 0;
+      if (u.role === 'OWNER') return wsMatch + 4;
+      if (String(u.role || '').includes('MANAGER')) return wsMatch + 3;
+      if (u.role !== 'CUSTOMER') return wsMatch + 2;
+      return wsMatch + 1;
+    };
+    candidates.sort((a, b) => roleScore(b) - roleScore(a));
+    const callerProfile: any = candidates[0] || null;
 
     if (!callerProfile && !isSuperAdmin) {
       res.status(403).json({ error: "Perfil de usuário não autorizado." });
       return null;
     }
 
-    const cleanTargetWs = String(expectedWorkspaceId || '').trim().toLowerCase();
     const callerWs = String(callerProfile?.workspace_id || '').trim().toLowerCase();
 
     if (!isSuperAdmin && (!cleanTargetWs || callerWs !== cleanTargetWs)) {

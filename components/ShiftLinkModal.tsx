@@ -87,6 +87,8 @@ export const ShiftLinkModal: React.FC<ShiftLinkModalProps> = ({
         const freshToken = await getValidAccessToken(true);
         if (freshToken) {
           resp = await requestLink(freshToken);
+        } else {
+          throw new Error('Sua sessão expirou neste aparelho. Clique em Sair e entre novamente com seu PIN.');
         }
       }
 

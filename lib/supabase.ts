@@ -403,13 +403,18 @@ export const getValidAccessToken = async (forceRefresh = false): Promise<string 
 
     // Attempt refresh using existing refresh_token
     try {
-      const { data: refData } = await supabase.auth.refreshSession();
+      const { data: refData, error: refErr } = await supabase.auth.refreshSession();
       const refToken = refData?.session?.access_token;
-      if (refToken && isJwtValid(refToken)) {
+      if (!refErr && refToken && isJwtValid(refToken)) {
         return refToken;
       }
     } catch (e) {
       console.warn('[Auth] refreshSession falhou:', e);
+    }
+
+    // Clear broken/revoked local Supabase Auth session before re-authenticating
+    if (forceRefresh) {
+      await supabase.auth.signOut({ scope: 'local' }).catch(() => {});
     }
 
     // Fallback: if user is logged in via cached profile in localStorage, re-establish real Auth session
@@ -455,7 +460,7 @@ export const getValidAccessToken = async (forceRefresh = false): Promise<string 
       } catch {}
     }
 
-    // Sync PIN / email_confirm in Auth if Auth password was out of sync with users.access_code
+    // Sync PIN / auth_id / email_confirm in Auth if Auth password or link was out of sync with users.access_code
     if (savedUser.id && uniqueEmails.length > 0) {
       try {
         const syncRes = await fetch('/api/auth/force-sync-pin', {
@@ -464,7 +469,11 @@ export const getValidAccessToken = async (forceRefresh = false): Promise<string 
           body: JSON.stringify({ userId: savedUser.id, pin })
         });
         if (syncRes.ok) {
-          for (const emailCandidate of uniqueEmails) {
+          const syncJson = await syncRes.json().catch(() => ({}));
+          const emailsToTry = syncJson?.email
+            ? Array.from(new Set([String(syncJson.email).toLowerCase(), ...uniqueEmails]))
+            : uniqueEmails;
+          for (const emailCandidate of emailsToTry) {
             try {
               const res = await supabase.auth.signInWithPassword({ email: emailCandidate, password: pin });
               const tok = res.data?.session?.access_token;
