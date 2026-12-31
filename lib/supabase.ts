@@ -1,8 +1,20 @@
 import { createClient } from '@supabase/supabase-js';
 
 const metaEnv = typeof import.meta !== 'undefined' ? (import.meta as any).env : undefined;
-const supabaseUrl = metaEnv?.VITE_SUPABASE_URL || 'https://vvxvwntjwjzalzjiwrmm.supabase.co';
-const supabaseAnonKey = metaEnv?.VITE_SUPABASE_ANON_KEY || 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InZ2eHZ3bnRqd2p6YWx6aml3cm1tIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NjYwOTkyMjcsImV4cCI6MjA4MTY3NTIyN30.HrjArI3Mq5dvsYhQXTJw-cL691J7QMhj9ixh6mzz6sI'; 
+const FALLBACK_CLIENT_URL = 'https://vvxvwntjwjzalzjiwrmm.supabase.co';
+const normalizeClientUrl = (raw?: string): string => {
+  const cleaned = String(raw || '').trim().replace(/^["']|["']$/g, '');
+  if (!cleaned) return FALLBACK_CLIENT_URL;
+  try {
+    const parsed = new URL(/^https?:\/\//i.test(cleaned) ? cleaned : `https://${cleaned}`);
+    if (parsed.hostname === 'supabase.com' || parsed.hostname.endsWith('.supabase.com')) return FALLBACK_CLIENT_URL;
+    return parsed.origin;
+  } catch {
+    return FALLBACK_CLIENT_URL;
+  }
+};
+const supabaseUrl = normalizeClientUrl(metaEnv?.VITE_SUPABASE_URL);
+const supabaseAnonKey = String(metaEnv?.VITE_SUPABASE_ANON_KEY || 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InZ2eHZ3bnRqd2p6YWx6aml3cm1tIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NjYwOTkyMjcsImV4cCI6MjA4MTY3NTIyN30.HrjArI3Mq5dvsYhQXTJw-cL691J7QMhj9ixh6mzz6sI').trim(); 
 
 console.log('[DEBUG_SUPABASE] Initializing Supabase client with url:', supabaseUrl);
 

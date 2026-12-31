@@ -17,11 +17,33 @@ const FALLBACK_SUPABASE_SERVICE_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJp
 
 const cleanEnvVal = (val?: string) => (val || '').trim().replace(/^["']|["']$/g, '');
 
+const normalizeSupabaseUrl = (raw?: string): string => {
+  const cleaned = cleanEnvVal(raw);
+  if (!cleaned) return '';
+  try {
+    const withProto = /^https?:\/\//i.test(cleaned) ? cleaned : `https://${cleaned}`;
+    const parsed = new URL(withProto);
+    // Reject dashboard URLs or bare strings without a valid domain
+    if (!parsed.hostname.includes('.') || parsed.hostname === 'supabase.com' || parsed.hostname.endsWith('.supabase.com')) {
+      return '';
+    }
+    return parsed.origin;
+  } catch {
+    return '';
+  }
+};
+
 function getSupabaseAdmin() {
   if (!supabaseAdmin) {
-    // Forçamos a URL e a Service Key do projeto para garantir consistência total
-    const supabaseUrl = cleanEnvVal(process.env.VITE_SUPABASE_URL) || cleanEnvVal(process.env.SUPABASE_URL) || FALLBACK_SUPABASE_URL;
-    let supabaseServiceKey = cleanEnvVal(process.env.SUPABASE_SERVICE_ROLE_KEY) || cleanEnvVal(process.env.VITE_SUPABASE_SERVICE_ROLE_KEY) || FALLBACK_SUPABASE_SERVICE_KEY;
+    // Forçamos a URL limpa (somente origin) e a Service Key do projeto para garantir consistência total
+    const supabaseUrl =
+      normalizeSupabaseUrl(process.env.VITE_SUPABASE_URL) ||
+      normalizeSupabaseUrl(process.env.SUPABASE_URL) ||
+      FALLBACK_SUPABASE_URL;
+    let supabaseServiceKey =
+      cleanEnvVal(process.env.SUPABASE_SERVICE_ROLE_KEY) ||
+      cleanEnvVal(process.env.VITE_SUPABASE_SERVICE_ROLE_KEY) ||
+      FALLBACK_SUPABASE_SERVICE_KEY;
 
     // Se a key da hospedagem estiver truncada/inválida ou for de outro projeto enquanto usa o mesmo Supabase URL, usa a do projeto
     if (supabaseUrl.includes('vvxvwntjwjzalzjiwrmm')) {
@@ -41,7 +63,7 @@ function getSupabaseAdmin() {
       supabaseAdmin = createClient(supabaseUrl, supabaseServiceKey, {
         auth: { persistSession: false, autoRefreshToken: false }
       });
-      console.log("[Kernel] Supabase Admin inicializado.");
+      console.log("[Kernel] Supabase Admin inicializado em:", supabaseUrl);
     } catch (e) {
       console.error("[Kernel] Erro ao instanciar Supabase Client:", e);
       return null;
@@ -1364,7 +1386,7 @@ async function startServer() {
   };
 
   const verifyWorkspaceCaller = async (req: any, res: any, expectedWorkspaceId: string) => {
-    const supabase = getSupabaseAdmin();
+    let supabase = getSupabaseAdmin();
     if (!supabase) {
       res.status(500).json({ error: "Banco de dados indisponível no servidor." });
       return null;
@@ -1378,7 +1400,14 @@ async function startServer() {
     }
 
     let { data: authData, error: authError } = await supabase.auth.getUser(token);
-    if (authError && String(authError.message || '').toLowerCase().includes('invalid api key')) {
+    const errLower = String(authError?.message || '').toLowerCase();
+    if (
+      authError &&
+      (errLower.includes('invalid api key') ||
+        errLower.includes('invalid path') ||
+        errLower.includes('unexpected') ||
+        errLower.includes('fetch failed'))
+    ) {
       const fallbackAdmin = createClient(FALLBACK_SUPABASE_URL, FALLBACK_SUPABASE_SERVICE_KEY, {
         auth: { persistSession: false, autoRefreshToken: false }
       });
@@ -1386,6 +1415,7 @@ async function startServer() {
       if (!retry.error && retry.data?.user) {
         authData = retry.data;
         authError = null;
+        supabase = fallbackAdmin;
       }
     }
 
